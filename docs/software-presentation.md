@@ -41,6 +41,7 @@ AccessHub сделан как production-like MVP: это не статичны�
 | --- | --- |
 | Access request / заявка на доступ | Запрос на выдачу доступа сотруднику к сервису на конкретном уровне. |
 | Access grant / доступ | Внутренняя запись AccessHub о том, что сотрудник имеет, имел или потерял доступ к сервису. |
+| Access revocation request / запрос на отзыв | Workflow-запись, которая фиксирует намерение отозвать доступ, approval/action статус, reason/source, evidence и путь до final internal revoke. |
 | Provisioning / провижининг | В MVP - job-based workflow выдачи во внутренней модели AccessHub; реальные изменения во внешних системах требуют интеграций. |
 | Provisioning job | Задача, созданная после approve. Только provisioning engine создает internal active grant. |
 | Access Review Campaign / кампания ревью доступов | Периодическая проверка active grants: Security Admin запускает campaign, service owners/managers принимают решения по assigned items, Auditor смотрит read-only. |
@@ -93,11 +94,11 @@ AccessHub - это не замена Google Workspace, Slack, GitHub или 1Pas
 - применяет seeded approval policies: low-risk auto-approve, high-risk owner/security approval, privileged two-step approval и default owner/security approval;
 - поддерживает согласование и ProvisioningJob engine для `api_mock`, `manual`, `invite`, `hybrid` и `vault` типов;
 - поддерживает temporary access через `expires_at`, expiration filters, manual processing endpoint и статус `pending_revocation`;
-- поддерживает явный revoke для active/pending-revocation grants с actor/reason и осторожной очисткой vault grants;
+- поддерживает Advanced Revoke Flow: `AccessRevocationRequest` поверх final internal revoke, approve/reject/cancel/execute actions, manual/API handling, evidence и emergency path для Security Admin;
 - поддерживает Access Review Campaigns по active grants: Security Admin создает/активирует/закрывает campaigns, service owners и managers решают assigned review items, Auditor смотрит read-only;
 - фиксирует review decisions `keep`, `revoke`, `needs_investigation`, а unresolved items остаются с `null` decision;
 - запускает onboarding и offboarding для internal access grants и lifecycle-планов;
-- создает in-app notifications для access-request, approval, provisioning, expiration, revocation, access-review, lifecycle и offboarding событий;
+- создает in-app notifications для access-request, approval, provisioning, expiration, revocation request, grant revocation, access-review, lifecycle и offboarding событий;
 - хранит mock delivery log rows для `in_app`, `email_mock` и `slack_mock` без реальной отправки во внешние сети;
 - ведет hardened audit log чувствительных действий с sanitized metadata, filters, export и integrity check;
 - хранит секреты в internal encrypted vault с current version, metadata-only version history, rotation status и manual rotate endpoint;
@@ -106,7 +107,7 @@ AccessHub - это не замена Google Workspace, Slack, GitHub или 1Pas
 
 Главная идея: компания может начать управлять реестром доступов, заявками и ответственностью уже до того, как будут подключены реальные SCIM/OAuth-интеграции.
 
-Важная граница MVP: AccessHub в текущем виде не меняет фактические права в Google Workspace, Slack, GitHub, Figma или других внешних сервисах. Он управляет внутренней моделью доступов и provisioning jobs; `api_mock`/`hybrid` имитируют API-шаги, `manual`/`invite` требуют подтверждения, `vault` выдает внутренний доступ к настроенным secret records без раскрытия plaintext через provisioning. Temporary access processing, access-review revoke decisions и vault rotation остаются внутренними и явными: нет background worker'а, auto-revoke во внешнем SaaS, автоматической внешней ротации credentials, renew или extend workflow. Review decision `revoke` только переводит grant в `pending_revocation`; финальный revoke остается отдельным endpoint/offboarding action. Реальные изменения во внешних tenant'ах, SCIM/OAuth flows, Slack/GitHub/Google provisioning, external vault/KMS/HSM и синхронизация с IdP относятся к roadmap.
+Важная граница MVP: AccessHub в текущем виде не меняет фактические права в Google Workspace, Slack, GitHub, Figma или других внешних сервисах. Он управляет внутренней моделью доступов и provisioning jobs; `api_mock`/`hybrid` имитируют API-шаги, `manual`/`invite` требуют подтверждения, `vault` выдает внутренний доступ к настроенным secret records без раскрытия plaintext через provisioning. Temporary access processing, access-review revoke decisions, revocation requests и vault rotation остаются внутренними и явными: нет background worker'а, SCIM/OAuth revoke во внешнем SaaS, revoke rollback, mass revoke automation, автоматической внешней ротации credentials, renew или extend workflow. Review decision `revoke` создает/reuses pending-action revocation request и переводит grant в `pending_revocation`; финальный revoke остается отдельным execute/manual-task/direct-revoke/offboarding action. Реальные изменения во внешних tenant'ах, SCIM/OAuth flows, Slack/GitHub/Google provisioning, external vault/KMS/HSM и синхронизация с IdP относятся к roadmap.
 
 ## 4. Для кого сделан AccessHub
 
@@ -237,6 +238,7 @@ Dashboard - первый экран для операционного контр
 - количество temporary grants, которые истекают в ближайшие 7 дней;
 - количество expired active grants;
 - количество grants в `pending_revocation`;
+- количество open revocation requests, pending approval revoke requests и pending action revoke requests;
 - количество просроченных ротаций секретов;
 - количество критичных сервисов;
 - количество открытых offboarding-планов;
@@ -315,6 +317,8 @@ Dashboard - первый экран для операционного контр
 - `revoked` - доступ закрыт во внутренней модели, с сохранением actor/reason.
 
 `pending_revocation` считается outstanding grant и блокирует создание дубля для того же employee/service/access-level до явного revoke.
+
+Revoke action в разделе доступов теперь создает `AccessRevocationRequest`, а не обязательно сразу закрывает grant. Normal flow: request появляется как `pending_approval`, approve переводит его в `pending_action`, grant становится `pending_revocation`, а final revoke закрывается execute/manual task/direct revoke/offboarding. Security Admin emergency path может выполнить final internal revoke сразу, но не должен перезаписывать metadata уже существующего open request.
 
 Зачем это важно:
 
@@ -463,6 +467,43 @@ Security смысл:
 - revoke хранит actor/reason;
 - service-linked vault access удаляется или перевязывается, если другой active grant все еще обосновывает доступ для того же employee/service.
 
+### 5.6.1 Advanced Revoke Flow
+
+Advanced Revoke Flow делает отзыв доступа таким же явным workflow, как выдача доступа.
+
+Что реализовано:
+
+- `AccessRevocationRequest` поверх final internal revoke;
+- API `/access-revocation-requests`: list/get/create/approve/reject/cancel/execute;
+- statuses: `pending_approval`, `pending_action`, `completed`, `rejected`, `canceled`, `failed`;
+- reason codes: `expired`, `manager_request`, `security_risk`, `role_change`, `campaign_decision`;
+- sources: `user_request`, `manager_request`, `security_request`, `expiration`, `access_review`;
+- UI section "Запросы на отзыв" с фильтрами по status/reason/source и действиями approve/reject/cancel/execute;
+- dashboard counters: `open_revocation_requests`, `revocation_requests_pending_approval`, `revocation_requests_pending_action`;
+- suppress target notification для Security Admin/security scenarios.
+
+Normal flow:
+
+1. Пользователь с правом создает request на active или pending-revocation grant.
+2. Active-grant request стартует как `pending_approval`.
+3. Security Admin или owning Service Owner approve/reject. Requester/target self-action blocked.
+4. Approve переводит request в `pending_action`.
+5. Grant становится `pending_revocation` и остается outstanding до final revoke.
+6. Для `manual`, `invite`, `hybrid` создается live `ManualTask(revoke_access)`.
+7. Для `api_mock` и `vault` Security Admin/owner может выполнить `/execute` с evidence.
+8. Final internal revoke записывает `revoked_at`, `revoked_by`, `revocation_reason`, evidence и audit/notifications.
+
+Специальные случаи:
+
+- expired access processing создает или переиспользует pending-action request с source `expiration`;
+- access review `revoke` создает или переиспользует pending-action request с source `access_review`;
+- direct `/access-grants/{id}/revoke` и offboarding закрывают relevant open requests;
+- pending-revocation legacy grants backfilled startup migration'ом в revocation requests and live revoke manual tasks where required;
+- duplicate open request handling idempotent и не перезаписывает reason/source/suppression metadata;
+- Security Admin emergency path может завершить final internal revoke immediately, сохраняя metadata существующего open request.
+
+Граница MVP: это internal AccessHub workflow. Нет реального SCIM/OAuth deprovisioning, background revoke worker, rollback или mass revoke automation.
+
 ### 5.7 Onboarding
 
 Onboarding помогает выдать базовые доступы новому сотруднику.
@@ -610,6 +651,7 @@ Audit log фиксирует чувствительные действия.
 - access request expired;
 - provisioning job created/run/completed/canceled;
 - access grant expiration processed;
+- access revocation request created/approved/pending-action/rejected/canceled/completed/failed;
 - access grant revoked;
 - onboarding started;
 - offboarding started;
@@ -714,6 +756,7 @@ Notifications связывают workflow с пользователями, ко�
 - заявка auto-approved, approved или rejected;
 - provisioning job created/waiting/completed/canceled during offboarding;
 - temporary access expired and pending revocation;
+- access revocation request created/approval-required/approved/pending-action/rejected/canceled/completed/failed;
 - access grant revoked;
 - access review assigned/decided/revoke requested;
 - offboarding started/completed.
@@ -758,8 +801,8 @@ Business flow:
 4. Reviewers принимают решения по assigned items.
 5. `keep` закрывает item как подтвержденный доступ.
 6. `needs_investigation` оставляет явный follow-up signal для Security.
-7. `revoke` переводит internal grant в `pending_revocation`.
-8. Финальный revoke остается отдельным `/access-grants/{id}/revoke` или offboarding action.
+7. `revoke` создает или переиспользует pending-action `AccessRevocationRequest` и переводит internal grant в `pending_revocation`.
+8. Финальный revoke остается отдельным request execute/manual task/direct `/access-grants/{id}/revoke` или offboarding action.
 9. Campaign можно завершить только когда нет unresolved items.
 
 Граница MVP: campaign не вызывает Google/Slack/GitHub/Figma API, не отправляет реальные email/Slack messages и не является legal-grade certification export. Это внутренний review workflow с audit trail, scoped dashboard counters и mock notification delivery evidence.
@@ -778,7 +821,10 @@ Business flow:
 | Approve/reject текущий policy step | Security steps и owner/security steps | Нет | Если владелец сервиса | Owned services | Нет | Нет |
 | Run/complete provisioning job | Да | Нет | Если владелец сервиса | Owned services | Нет | Нет |
 | Process temporary expirations | Да | Нет | Если владелец сервиса | Owned services | Нет | Нет |
-| Revoke active/pending-revocation grant | Да | Нет | Если владелец сервиса | Owned services | Нет | Нет |
+| Create revocation request | Да | Role-change only | Direct reports/owned services/self | Owned services/self | Self | Нет |
+| Approve/reject revocation request | Да | Нет | Если владелец сервиса и не self-action | Owned services, не self-action | Нет | Нет |
+| Execute revoke request / final revoke | Да | Нет | Если владелец сервиса и не target | Owned services, не target | Нет | Нет |
+| Emergency revoke / suppress target notification | Да | Нет | Нет | Нет | Нет | Нет |
 | Manage access review campaigns | Да | Нет | Нет | Нет | Нет | Нет |
 | Смотреть access review campaigns/items | Да | Own access only | Assigned/self | Assigned/self | Self | Да, read-only |
 | Decide review item | Override unresolved | Нет | Assigned manager items | Assigned owner items | Нет | Нет |
@@ -893,13 +939,14 @@ Business flow:
 3. Grants view показывает доступ как temporary.
 4. Когда срок уже прошел, оператор запускает `POST /access-expirations/process` через UI/API.
 5. Expired active grant переходит в `pending_revocation`.
-6. Система пишет audit event и notifications.
-7. Оператор явно вызывает revoke с reason или закрывает доступ через offboarding.
+6. Система создает или переиспользует pending-action revocation request, пишет audit event и notifications.
+7. Оператор выполняет request для `api_mock`/`vault`, закрывает linked revoke manual task для manual/invite/hybrid, явно вызывает direct revoke или закрывает доступ через offboarding.
 
 Результат:
 
 - временный доступ не исчезает незаметно;
 - pending-revocation становится видимым action item;
+- revoke follow-up получает owner, status и evidence;
 - нет обещания background auto-revoke или реального внешнего SaaS revoke.
 
 ### Сценарий 6: offboarding сотрудника
@@ -911,12 +958,13 @@ Business flow:
 3. HR запускает offboarding.
 4. Система отменяет open provisioning jobs.
 5. Система отзывает internal active и pending-revocation grants.
-6. Система удаляет vault grants.
-7. Система отклоняет pending/approved access requests сотрудника.
-8. Система создает lifecycle/offboarding notifications для HR/Security Admin, actor и affected service owners.
-9. Создается lifecycle plan.
-10. HR завершает план отдельным подтверждением.
-11. Сотрудник становится terminated.
+6. Система завершает relevant open revocation requests.
+7. Система удаляет vault grants.
+8. Система отклоняет pending/approved access requests сотрудника.
+9. Система создает lifecycle/offboarding notifications для HR/Security Admin, actor и affected service owners.
+10. Создается lifecycle plan.
+11. HR завершает план отдельным подтверждением.
+12. Сотрудник становится terminated.
 
 Результат:
 
@@ -956,14 +1004,14 @@ Business flow:
 5. Employee видит own access under review read-only.
 6. Reviewer выбирает `keep`, `revoke` или `needs_investigation` и оставляет note.
 7. Если reviewer пытается сохранить собственный grant, backend блокирует self-`keep`.
-8. Если выбрано `revoke`, grant становится `pending_revocation`.
+8. Если выбрано `revoke`, grant становится `pending_revocation`, а система создает или переиспользует pending-action revocation request.
 9. Security Admin закрывает unresolved items override'ом при необходимости и завершает campaign, когда unresolved items больше нет.
 
 Результат:
 
 - бизнес получает проверяемый periodic access review;
 - responsibility распределена между manager/service owner/security;
-- revoke decision не обещает внешнее удаление доступа, а создает internal pending revocation для явного follow-up;
+- revoke decision не обещает внешнее удаление доступа, а создает internal revocation request follow-up для явного execute/manual-task/direct-revoke/offboarding closure;
 - audit и notifications фиксируют assignments, decisions и revoke requests.
 
 ## 8. Архитектура решения
@@ -999,6 +1047,7 @@ AccessHub построен как monorepo:
 - RBAC;
 - проверка статусов сотрудников;
 - provisioning job state transitions;
+- access revocation request state transitions;
 - access review campaign lifecycle and item decision rules;
 - lifecycle state transitions;
 - scoping данных;
@@ -1044,6 +1093,7 @@ AccessHub построен как monorepo:
 - AccessRequest;
 - ProvisioningJob;
 - AccessGrant;
+- AccessRevocationRequest;
 - AccessReviewCampaign;
 - AccessReviewItem;
 - LifecycleTemplate;
@@ -1120,7 +1170,19 @@ Production frontend:
 - фильтрация по статусу;
 - expiration filters: `temporary`, `permanent`, `expiring`, `expired`, `pending_revocation`;
 - `within_days` для expiring window;
-- revoke active/pending-revocation grant with reason.
+- direct final revoke active/pending-revocation grant with reason; completes relevant open revocation requests.
+
+### `/access-revocation-requests`
+
+- list/get revocation requests with backend scoping and optional status/reason/source/mine/grant filters;
+- create request for active/pending-revocation grant;
+- reason codes: `expired`, `manager_request`, `security_risk`, `role_change`, `campaign_decision`;
+- statuses: `pending_approval`, `pending_action`, `completed`, `rejected`, `canceled`, `failed`;
+- approve/reject pending-approval request;
+- cancel pending-approval request only;
+- execute pending-action request for `api_mock` and `vault` with evidence;
+- manual/invite/hybrid closure through linked `ManualTask(revoke_access)`;
+- Security Admin emergency path and target-notification suppression.
 
 ### `/access-expirations`
 
@@ -1142,7 +1204,7 @@ Production frontend:
 - Security Admin override for unresolved items;
 - complete active campaign only after all items are resolved;
 - cancel draft/active campaign;
-- review `revoke` marks the internal grant `pending_revocation`; it is not an external SaaS revocation.
+- review `revoke` creates/reuses pending-action revocation request and marks the internal grant `pending_revocation`; it is not an external SaaS revocation.
 
 ### `/lifecycle`
 
@@ -1183,7 +1245,8 @@ Production frontend:
 
 - агрегированный risk/ops summary;
 - temporary access metrics: expiring grants, expired active grants and pending revocations;
-- access review metrics: active campaigns, pending review items and items needing investigation.
+- revocation request metrics: open, pending approval and pending action requests;
+- access review metrics: active campaigns, pending review items and items needing investigation;
 - vault rotation metric: overdue secret rotations scoped to visible vault secrets.
 
 ## 10. Безопасность и ограничения
@@ -1214,19 +1277,26 @@ Production frontend:
 - access-grant expiration filters and dashboard risk counts;
 - explicit access expiration processing endpoint with admin all-scope and service-owner owned-scope behavior;
 - pending-revocation status before final revoke;
-- explicit grant revoke with actor/reason;
+- access revocation request workflow with create/approve/reject/cancel/execute;
+- revoke statuses/reason codes/sources and evidence/external-reference capture;
+- approve-to-pending-action transition that marks grant `pending_revocation`;
+- revoke manual tasks for manual/invite/hybrid services;
+- execute path for `api_mock` and `vault` revocations;
+- duplicate open revocation request idempotency without metadata overwrite;
+- Security Admin emergency revoke and target-notification suppression for security scenarios;
+- direct grant revoke with actor/reason and open-request completion;
 - conservative vault cleanup/relinking based on remaining active same employee/service grants;
 - access review campaign lifecycle with Security Admin create/activate/complete/cancel;
 - scoped manager/service-owner review item decisions and Auditor read-only access;
 - employee read-only visibility for own access under review;
 - server-side self-keep guard for review items;
-- review `revoke` decision marking internal grants `pending_revocation` before explicit final revoke;
+- review `revoke` decision creating/reusing pending-action revocation request before explicit final revoke;
 - duplicate reviewer-type validation and legacy activation dedupe;
-- access review dashboard counters with backend scoping;
+- access review and revocation request dashboard counters with backend scoping;
 - UI duplicate warning/block for obvious outstanding grant duplicates;
 - backend block for duplicate open requests and duplicate outstanding grant creation at provisioning stage;
 - DB-level partial unique index for outstanding grants;
-- startup migration helper for provisioning, approval-policy, notification and expiration schema/backfill plus outstanding-grant and notification-index checks;
+- startup migration helper for provisioning, approval-policy, notification, revocation request and expiration schema/backfill plus outstanding-grant/open-revocation and notification-index checks;
 - current-user notification scoping and read-state APIs;
 - notification metadata/payload redaction before storage and mock delivery logging;
 - Security Admin/Auditor-only notification delivery log;
@@ -1262,6 +1332,8 @@ Production frontend:
 - background worker/scheduler for expiration processing;
 - automatic external SaaS revoke for expired access;
 - automatic external SaaS revoke from access-review decisions;
+- real SCIM/OAuth deprovisioning from revocation requests;
+- revocation rollback or mass revoke automation;
 - renew/extend workflow for temporary access;
 - external vault/KMS/HSM custody, envelope encryption or real secret delivery;
 - automatic external credential rotation or background secret-rotation scheduler;
@@ -1330,11 +1402,12 @@ Guardrail для запуска:
 - pending requests;
 - active review campaigns, pending review items, investigation items;
 - expiring/expired temporary access and pending revocations;
+- open revocation requests and pending approval/action revoke counters;
 - доступ к разделам.
 
 Сказать:
 
-"Система сразу показывает операционную картину: сколько сотрудников, внутренних доступов, заявок, review campaigns/items, временных доступов около expiry, pending revocations, просроченных ротаций и критичных сервисов. Это не просто справочник, а рабочая панель контроля."
+"Система сразу показывает операционную картину: сколько сотрудников, внутренних доступов, заявок, review campaigns/items, временных доступов около expiry, pending revocations, revoke requests, просроченных ротаций и критичных сервисов. Это не просто справочник, а рабочая панель контроля."
 
 ### 0:45-1:30 - Доступы и каталог сервисов
 
@@ -1391,24 +1464,40 @@ Guardrail для запуска:
 
 "Owner-capabilities зависят от ownership конкретного сервиса и текущего policy step. High-risk/default routes закрываются owner или security, а privileged route требует owner step и отдельного Security Admin. Final approve создает job, но не grant; grant появляется только когда provisioning engine успешно выполняет run/complete. Это внутренняя модель AccessHub, а не реальное изменение в Google, Slack или GitHub."
 
-"Temporary access processing сделан как explicit control: оператор запускает обработку истекших доступов в grants view/API, expired active grants становятся pending_revocation, а затем закрываются отдельным revoke. Это не background auto-revoke worker."
+"Temporary access processing сделан как explicit control: оператор запускает обработку истекших доступов в grants view/API, expired active grants становятся pending_revocation и получают revocation request follow-up, а затем закрываются execute/manual task/direct revoke/offboarding. Это не background auto-revoke worker."
 
 ### 3:20-4:05 - Access review campaign
 
 Показать:
 
 - Access Reviews section под `admin@accesshub.local`;
+- Revocation Requests section после revoke decision;
 - создание campaign с service scope и reviewer types;
 - activation и progress;
 - assigned items под manager/service owner;
 - decision `keep`/`needs_investigation`/`revoke`;
+- pending-action revocation request created/reused;
 - dashboard counters после решения.
 
 Сказать:
 
-"Access Review Campaigns превращают grants inventory в регулярный governance process. Security Admin запускает campaign, backend создает items по active grants, reviewers видят только свой scope, Auditor смотрит read-only. Если решение `revoke`, AccessHub помечает internal grant как pending_revocation; реальное внешнее удаление и финальный internal revoke остаются отдельным action/runbook."
+"Access Review Campaigns превращают grants inventory в регулярный governance process. Security Admin запускает campaign, backend создает items по active grants, reviewers видят только свой scope, Auditor смотрит read-only. Если решение `revoke`, AccessHub создает или переиспользует revocation request, помечает internal grant как pending_revocation и требует явного execute/manual task/direct revoke/offboarding для final internal revoke. Реальное внешнее удаление остается production connector/manual runbook."
 
-### 4:05-4:55 - HR lifecycle: onboarding и offboarding
+### 4:05-4:45 - Revocation Requests
+
+Показать:
+
+- Access Grants revoke action;
+- create request as Security Admin or Service Owner;
+- `pending_approval` -> approve -> `pending_action`;
+- linked `ManualTask(revoke_access)` for manual/invite/hybrid or execute button for `api_mock`/`vault`;
+- optional Security Admin emergency revoke and suppress target notification toggle.
+
+Сказать:
+
+"Отзыв доступа теперь не просто кнопка delete. Это отдельный workflow с reason/source, approval, pending action, evidence и audit trail. Для ручных сервисов задача уходит в Manual Tasks, для mock API/vault можно выполнить internal revoke через execute. Emergency path нужен для security incidents, но даже он не обещает SCIM/OAuth deprovisioning во внешнем SaaS."
+
+### 4:45-5:25 - HR lifecycle: onboarding и offboarding
 
 Показать:
 
@@ -1425,7 +1514,7 @@ Guardrail для запуска:
 
 "HR управляет процессом, но не становится источником privilege escalation. Offboarding закрывает внутренние access grants, vault grants, open provisioning jobs и старые заявки; реальные внешние аккаунты требуют production-коннекторов или manual runbook."
 
-### 4:55-5:45 - Секреты и audit
+### 5:25-6:05 - Секреты и audit
 
 Показать:
 
@@ -1444,7 +1533,7 @@ Guardrail для запуска:
 
 "Shared-секреты нельзя просто хранить в Notion или чатах. В MVP они шифруются, имеют version/rotation metadata и раскрываются только через explicit grant, причину и acknowledgement. Это не замена enterprise vault, но показывает правильный risk model."
 
-### 5:45-6:30 - Auditor и role scoping
+### 6:05-6:45 - Auditor и role scoping
 
 Показать вход под:
 
@@ -1457,7 +1546,7 @@ Guardrail для запуска:
 
 "Auditor также может смотреть `/notification-deliveries`: это delivery evidence для mock in-app/email/Slack rows, а не внешний отправленный email или Slack message."
 
-### 6:30-7:00 - Закрытие на бизнес-метрики
+### 6:45-7:00 - Закрытие на бизнес-метрики
 
 Показать или проговорить:
 
@@ -1518,7 +1607,7 @@ Guardrail для запуска:
 - KMS/HSM or external vault hardening;
 - real SSO/MFA provider integrations;
 - approval exceptions and escalations;
-- temporary access reporting and escalation around pending revocations;
+- temporary access and revocation request reporting/escalation beyond delivered counters;
 - scheduled runbook integration around explicit expiration processing;
 - policy administration UI.
 
@@ -1536,7 +1625,8 @@ Guardrail для запуска:
 | Обоснованность заявок | Access request justification | Снизить долю заявок без понятного justification до 0% для сервисов medium/high criticality. |
 | Duplicate outstanding grant prevention | UI duplicate checks, provisioning validation, outstanding-grant partial unique index, rejected/failed duplicate completions | Снизить количество дублей active/pending-revocation grants; backend не должен создавать второй outstanding grant при provisioning success. |
 | Temporary access hygiene | Access grants: `expires_at`, `expiration_processed_at`, `pending_revocation`, revoke events | Истекающие доступы видны до expiry; expired active grants переводятся в pending_revocation через explicit process endpoint и затем явно закрываются revoke/offboarding. |
-| Access review completion | Access review campaigns/items: status, decision, reviewer type, decided_at | 100% campaign items получают `keep`, `revoke` или `needs_investigation`; revoke decisions создают pending revocation follow-up без обещания external SaaS revoke. |
+| Revocation follow-up hygiene | Access revocation requests: status/source/reason, approved_at, completed_at, evidence_note, external_reference | Open revocation requests не висят без owner/action; pending-action закрывается execute/manual task/direct revoke/offboarding без обещания external SaaS revoke. |
+| Access review completion | Access review campaigns/items: status, decision, reviewer type, decided_at | 100% campaign items получают `keep`, `revoke` или `needs_investigation`; revoke decisions создают pending-action revocation request без обещания external SaaS revoke. |
 | Secret rotation hygiene | Secret records and versions: current version, rotation status, rotation due/required dates, last rotated/revealed | Уменьшить overdue rotations и вынести shared credentials из чатов в controlled vault process. |
 | Audit response time | Время ответа на вопросы "у кого есть доступ к сервису X" и "кто согласовал доступ Y" | Сократить ручной сбор данных с часов до минут. |
 
@@ -1548,6 +1638,7 @@ Guardrail для запуска:
 - Более строгая модель secrets key rotation beyond delivered Vault Maturity metadata.
 - Cross-module search/filtering/pagination beyond the delivered audit filters.
 - Улучшенный access review workflow: recurring scheduling, evidence attachments, exports and escalations.
+- Revoke hardening beyond delivered workflow: connector-backed external revoke, retries/status mapping and bulk-preview controls.
 - Notification delivery hardening: preferences, escalation rules and retry handling.
 
 ### Интеграции
@@ -1574,6 +1665,7 @@ Guardrail для запуска:
 
 - recurring/evidence/export layer for access review campaigns;
 - scheduled execution/runbook around `/access-expirations/process`;
+- connector-backed revoke execution beyond internal `AccessRevocationRequest`;
 - emergency break-glass flow;
 - external vault integration and automatic credential rotation jobs;
 - service risk scoring;
@@ -1614,7 +1706,7 @@ Guardrail для запуска:
 
 - реализован operational Access Review Campaign workflow;
 - evidence attachments, formal compliance exports, recurring schedules и external revoke automation относятся к hardening roadmap;
-- review `revoke` в MVP создает internal pending revocation follow-up, а не закрывает доступ во внешнем SaaS.
+- review `revoke` в MVP создает internal pending-action revocation request, а не закрывает доступ во внешнем SaaS.
 
 Не делался multi-tenant SaaS.
 
@@ -1637,6 +1729,7 @@ AccessHub - это рабочий MVP внутреннего продукта д
 - честную работу с секретами;
 - onboarding/offboarding как ключевые workflows;
 - Access Review Campaigns как governance workflow поверх active grants;
+- Advanced Revoke Flow как controlled workflow для удаления internal access с approval, action и evidence;
 - in-app notifications for operational follow-up without promising external delivery;
 - документацию и delivery readiness.
 

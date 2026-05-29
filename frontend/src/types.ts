@@ -149,6 +149,40 @@ export type AccessGrant = {
   revoked_by: Employee | null;
 };
 
+export type AccessRevocationRequest = {
+  id: string;
+  access_grant_id: string;
+  status: string;
+  source: string;
+  reason_code: string;
+  reason_note: string;
+  priority: string;
+  suppress_target_notification: boolean;
+  policy_snapshot: Record<string, unknown> | null;
+  decision_note: string;
+  evidence_note: string;
+  external_reference: string;
+  access_review_item_id: string | null;
+  requested_at: string;
+  approved_at: string | null;
+  rejected_at: string | null;
+  canceled_at: string | null;
+  completed_at: string | null;
+  failed_at: string | null;
+  grant_snapshot: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+  requester: Employee | null;
+  employee: Employee;
+  service: Service;
+  access_level: AccessLevel;
+  approved_by: Employee | null;
+  rejected_by: Employee | null;
+  canceled_by: Employee | null;
+  completed_by: Employee | null;
+  access_grant: AccessGrant;
+};
+
 export type AccessReviewProgress = {
   total_items: number;
   decided_items: number;
@@ -236,6 +270,7 @@ export type ManualTask = {
   access_request_id: string | null;
   access_grant_id: string | null;
   access_review_item_id: string | null;
+  access_revocation_request_id: string | null;
   lifecycle_plan_id: string | null;
   secret_id: string | null;
   assignee: Employee | null;
@@ -396,6 +431,9 @@ export type Dashboard = {
   expiring_grants: number;
   expired_active_grants: number;
   pending_revocations: number;
+  open_revocation_requests: number;
+  revocation_requests_pending_approval: number;
+  revocation_requests_pending_action: number;
   open_manual_tasks: number;
   overdue_manual_tasks: number;
   my_manual_tasks: number;

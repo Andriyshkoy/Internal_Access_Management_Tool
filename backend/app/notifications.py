@@ -11,6 +11,7 @@ from app.models import (
     AccessRequest,
     AccessReviewCampaign,
     AccessReviewItem,
+    AccessRevocationRequest,
     Employee,
     EmployeeStatus,
     LifecyclePlan,
@@ -148,6 +149,7 @@ def manual_task_context(task: ManualTask) -> dict[str, Any]:
         "access_request_id": task.access_request_id,
         "access_grant_id": task.access_grant_id,
         "access_review_item_id": task.access_review_item_id,
+        "access_revocation_request_id": task.access_revocation_request_id,
         "lifecycle_plan_id": task.lifecycle_plan_id,
         "secret_id": task.secret_id,
     }
@@ -155,6 +157,12 @@ def manual_task_context(task: ManualTask) -> dict[str, Any]:
 
 def manual_task_recipient_ids(db: Session, task: ManualTask) -> set[str]:
     recipient_ids = {task.assignee_id, *active_role_ids(db, {UserRole.SECURITY_ADMIN.value})}
+    suppressed_revocation_target_id = (
+        task.access_revocation_request.employee_id
+        if task.access_revocation_request is not None
+        and task.access_revocation_request.suppress_target_notification
+        else None
+    )
     access_request = task.access_request or (
         task.provisioning_job.access_request if task.provisioning_job else None
     )
@@ -182,8 +190,18 @@ def manual_task_recipient_ids(db: Session, task: ManualTask) -> set[str]:
                     task.access_review_item.grant.employee_id,
                 }
             )
+    if task.access_revocation_request is not None:
+        recipient_ids.update(
+            revocation_request_recipient_ids(
+                db,
+                task.access_revocation_request,
+                include_target=not task.access_revocation_request.suppress_target_notification,
+            )
+        )
     if task.secret is not None:
         recipient_ids.update({task.secret.owner_id, task.secret.service.owner_id})
+    if suppressed_revocation_target_id is not None:
+        recipient_ids.discard(suppressed_revocation_target_id)
     return {recipient_id for recipient_id in recipient_ids if recipient_id}
 
 
@@ -625,13 +643,19 @@ def publish_access_grant_revoked(
     actor: Employee,
     previous_status: str,
     removed_secret_grants: int,
+    *,
+    metadata: dict[str, Any] | None = None,
+    suppress_target_notification: bool = False,
 ) -> None:
-    metadata = grant_context(grant)
-    metadata["previous_status"] = previous_status
-    metadata["removed_secret_grants"] = removed_secret_grants
+    event_metadata = metadata or grant_context(grant)
+    event_metadata["previous_status"] = previous_status
+    event_metadata["removed_secret_grants"] = removed_secret_grants
+    recipient_ids = grant_recipient_ids(db, grant)
+    if suppress_target_notification:
+        recipient_ids.discard(grant.employee_id)
     publish_to_recipients(
         db,
-        active_employees_by_id(db, grant_recipient_ids(db, grant)),
+        active_employees_by_id(db, recipient_ids),
         event_type="access_grant.revoked",
         severity="warning",
         title="Access revoked",
@@ -641,8 +665,219 @@ def publish_access_grant_revoked(
         target_section="grants",
         actor=actor,
         action_url=f"/access-grants/{grant.id}",
-        metadata=metadata,
+        metadata=event_metadata,
         dedupe_key=f"access_grant:{grant.id}:revoked",
+    )
+
+
+def revocation_request_context(request: AccessRevocationRequest) -> dict[str, Any]:
+    return {
+        "revocation_request_id": request.id,
+        "grant_id": request.access_grant_id,
+        "requester_id": request.requester_id,
+        "target_employee_id": request.employee_id,
+        "target_email": request.employee.email,
+        "service_id": request.service_id,
+        "service_name": request.service.name,
+        "access_level_id": request.access_level_id,
+        "access_level_name": request.access_level.name,
+        "status": request.status,
+        "source": request.source,
+        "reason_code": request.reason_code,
+        "priority": request.priority,
+        "suppress_target_notification": request.suppress_target_notification,
+        "access_review_item_id": request.access_review_item_id,
+        "evidence_note": request.evidence_note,
+        "external_reference": request.external_reference,
+    }
+
+
+def revocation_request_recipient_ids(
+    db: Session,
+    request: AccessRevocationRequest,
+    *,
+    include_target: bool,
+) -> set[str]:
+    recipient_ids = {
+        request.requester_id,
+        request.service.owner_id,
+        *active_role_ids(db, {UserRole.SECURITY_ADMIN.value}),
+    }
+    if include_target:
+        recipient_ids.add(request.employee_id)
+    else:
+        recipient_ids.discard(request.employee_id)
+    return {recipient_id for recipient_id in recipient_ids if recipient_id}
+
+
+def publish_access_revocation_request_event(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee | None,
+    *,
+    suffix: str,
+    severity: str,
+    title: str,
+    body: str,
+    approval_only: bool = False,
+    include_target: bool | None = None,
+) -> None:
+    metadata = revocation_request_context(request)
+    target_allowed = (
+        not request.suppress_target_notification
+        if include_target is None
+        else include_target and not request.suppress_target_notification
+    )
+    recipient_ids = revocation_request_recipient_ids(db, request, include_target=target_allowed)
+    if approval_only:
+        recipient_ids = (
+            active_service_owner_ids(db, request.service)
+            | active_role_ids(db, {UserRole.SECURITY_ADMIN.value})
+        ) - {request.requester_id, request.employee_id}
+    publish_to_recipients(
+        db,
+        active_employees_by_id(db, recipient_ids),
+        event_type=f"access_revocation_request.{suffix}",
+        severity=severity,
+        title=title,
+        body=body,
+        entity_type="access_revocation_request",
+        entity_id=request.id,
+        target_section="revocations",
+        actor=actor,
+        action_url=f"/access-revocation-requests/{request.id}",
+        metadata=metadata,
+        dedupe_key=f"access_revocation_request:{request.id}:{suffix}",
+    )
+
+
+def publish_access_revocation_request_created(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee | None,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="created",
+        severity="warning" if request.priority in {"high", "critical"} else "info",
+        title="Access revocation requested",
+        body=f"{request.service.name} {request.access_level.name} for {request.employee.email}.",
+    )
+
+
+def publish_access_revocation_request_approval_required(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee | None,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="approval_required",
+        severity="warning",
+        title="Revocation approval required",
+        body=f"Approve revocation for {request.employee.email} in {request.service.name}.",
+        approval_only=True,
+        include_target=False,
+    )
+
+
+def publish_access_revocation_request_approved(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="approved",
+        severity="warning",
+        title="Access revocation approved",
+        body=f"{request.service.name} access for {request.employee.email} is pending action.",
+    )
+
+
+def publish_access_revocation_request_pending_action(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee | None,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="pending_action",
+        severity="warning",
+        title="Access revocation pending action",
+        body=f"Complete revocation for {request.employee.email} in {request.service.name}.",
+    )
+
+
+def publish_access_revocation_request_rejected(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="rejected",
+        severity="info",
+        title="Access revocation rejected",
+        body=f"{request.service.name} access revocation for {request.employee.email} was rejected.",
+    )
+
+
+def publish_access_revocation_request_canceled(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="canceled",
+        severity="info",
+        title="Access revocation canceled",
+        body=f"{request.service.name} access revocation for {request.employee.email} was canceled.",
+    )
+
+
+def publish_access_revocation_request_completed(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="completed",
+        severity="success",
+        title="Access revocation completed",
+        body=f"{request.service.name} access for {request.employee.email} was revoked.",
+    )
+
+
+def publish_access_revocation_request_failed(
+    db: Session,
+    request: AccessRevocationRequest,
+    actor: Employee,
+) -> None:
+    publish_access_revocation_request_event(
+        db,
+        request,
+        actor,
+        suffix="failed",
+        severity="warning",
+        title="Access revocation failed",
+        body=f"{request.service.name} access revocation for {request.employee.email} failed.",
     )
 
 

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from app import access_revocation_requests
 from app.approval_policies import create_access_request_with_policy
 from app.audit import audit
 from app.db import get_db
@@ -206,6 +207,23 @@ def create_offboarding_plan(
                 "source": "offboarding",
             },
         )
+        completed_revocation_requests = (
+            access_revocation_requests.complete_open_requests_for_grant_after_offboarding(
+                db,
+                grant,
+                current_user,
+                reason=reason,
+            )
+        )
+        if completed_revocation_requests:
+            checklist.append(
+                {
+                    "label": f"Complete open revocation requests for {grant.service.name}: {grant.access_level.name}",
+                    "status": "completed",
+                    "grant_id": grant.id,
+                    "revocation_requests": completed_revocation_requests,
+                }
+            )
     for grant in secret_grants:
         checklist.append(
             {

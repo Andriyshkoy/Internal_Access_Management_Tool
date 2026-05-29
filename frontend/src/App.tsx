@@ -31,6 +31,7 @@ import { api, apiBlob, ApiError, getAuthConfig, login, mockOidcLogin } from "./a
 import type {
   AccessExpirationProcess,
   AccessGrant,
+  AccessRevocationRequest,
   AccessReviewCampaign,
   AccessReviewItem,
   ApprovalStep,
@@ -59,6 +60,7 @@ type Section =
   | "dashboard"
   | "employees"
   | "grants"
+  | "revocations"
   | "services"
   | "requests"
   | "reviews"
@@ -74,6 +76,7 @@ type AppData = {
   services: Service[];
   requests: AccessRequest[];
   grants: AccessGrant[];
+  revocations: AccessRevocationRequest[];
   reviews: AccessReviewCampaign[];
   tasks: ManualTask[];
   jobs: ProvisioningJob[];
@@ -96,6 +99,14 @@ type EmployeeCreatePayload = {
 type LifecycleAction = "onboarding" | "offboarding";
 type RequestDecision = "approve" | "reject";
 type ManualTaskAction = "complete" | "reject" | "escalate" | "cancel";
+type RevocationDecisionAction = "approve" | "reject" | "cancel" | "execute";
+type RevocationCreatePayload = {
+  grant_id: string;
+  reason_code: string;
+  reason_note: string;
+  suppress_target_notification: boolean;
+  emergency: boolean;
+};
 type SecretReveal = {
   value: string;
   revealedAt: string;
@@ -112,6 +123,7 @@ const emptyData: AppData = {
   services: [],
   requests: [],
   grants: [],
+  revocations: [],
   reviews: [],
   tasks: [],
   jobs: [],
@@ -136,6 +148,7 @@ const nav = [
   { id: "dashboard", label: "Обзор", icon: LayoutDashboard },
   { id: "employees", label: "Сотрудники", icon: Users },
   { id: "grants", label: "Доступы", icon: Lock },
+  { id: "revocations", label: "Отзыв доступов", icon: XCircle },
   { id: "services", label: "Сервисы", icon: DatabaseZap },
   { id: "requests", label: "Заявки", icon: ClipboardList },
   { id: "reviews", label: "Ревью", icon: ClipboardCheck },
@@ -159,6 +172,8 @@ const statusText: Record<string, string> = {
   cancelled: "Отменена",
   revoked: "Отозван",
   pending_revocation: "К отзыву",
+  pending_approval: "Ожидает одобрения",
+  pending_action: "Ожидает действия",
   waiting_manual: "Ручной шаг",
   waiting_invite: "Ожидает invite",
   canceled: "Отменена",
@@ -240,10 +255,27 @@ const reviewDecisionText: Record<string, string> = {
   needs_investigation: "Нужна проверка",
 };
 
+const revocationReasonText: Record<string, string> = {
+  expired: "Истек срок",
+  manager_request: "Запрос руководителя",
+  security_risk: "Риск безопасности",
+  role_change: "Смена роли",
+  campaign_decision: "Решение ревью",
+};
+
+const revocationSourceText: Record<string, string> = {
+  user_request: "Запрос сотрудника",
+  manager_request: "Запрос менеджера",
+  security_request: "Запрос безопасности",
+  expiration: "Истечение",
+  access_review: "Ревью доступов",
+};
+
 const auditCategoryText: Record<string, string> = {
   access_expiration: "Истечение доступа",
   access_grant: "Доступ",
   access_request: "Заявка",
+  access_revocation_request: "Отзыв доступа",
   access_review: "Ревью",
   authentication: "Аутентификация",
   connector: "Коннектор",
@@ -260,6 +292,7 @@ const auditCategoryOptions = [
   "authentication",
   "access_request",
   "access_grant",
+  "access_revocation_request",
   "access_review",
   "access_expiration",
   "connector",
@@ -392,17 +425,62 @@ function canMutateTask(user: Employee | null, task: ManualTask, data: AppData): 
     .flatMap((campaign) => campaign.items)
     .find((item) => item.id === task.access_review_item_id);
   if (reviewItem?.grant.service.owner.id === user.id) return true;
+  const revocation = data.revocations.find((item) => item.id === task.access_revocation_request_id);
+  if (revocation?.service.owner.id === user.id) return true;
   if (user.role === "manager") {
     if (request?.employee.manager_id === user.id) return true;
     if (grant?.employee.manager_id === user.id) return true;
     if (reviewItem?.grant.employee.manager_id === user.id) return true;
+    if (revocation?.employee.manager_id === user.id) return true;
   }
   const secret = data.secrets.find((item) => item.id === task.secret_id);
   return secret?.service.owner.id === user.id;
 }
 
-function canManageGrant(user: Employee | null, grant: AccessGrant): boolean {
-  return isAdmin(user) || grant.service.owner.id === user?.id;
+function canCreateRevocationRequest(user: Employee | null, grant: AccessGrant): boolean {
+  if (!user || user.role === "auditor") return false;
+  if (isAdmin(user)) return true;
+  if (user.role === "hr") return true;
+  if (grant.employee.id === user.id) return true;
+  if (user.role === "manager" && grant.employee.manager_id === user.id) return true;
+  return grant.service.owner.id === user.id;
+}
+
+function revocationReasonOptionsForUser(user: Employee | null): Array<[string, string]> {
+  const options = Object.entries(revocationReasonText);
+  if (user?.role === "hr") {
+    return options.filter(([value]) => value === "role_change");
+  }
+  return options;
+}
+
+function defaultRevocationReasonCode(user: Employee | null, grant: AccessGrant): string {
+  if (user?.role === "hr") return "role_change";
+  return grant.status === "pending_revocation" ? "expired" : "manager_request";
+}
+
+function defaultRevocationReasonNote(user: Employee | null, grant: AccessGrant): string {
+  if (user?.role === "hr") return "Role changed.";
+  return grant.status === "pending_revocation" ? "Temporary access expired." : "Access no longer required.";
+}
+
+function canApproveRevocation(user: Employee | null, request: AccessRevocationRequest): boolean {
+  if (!user || user.role === "auditor" || request.status !== "pending_approval") return false;
+  if (request.employee.id === user.id || request.requester?.id === user.id) return false;
+  return isAdmin(user) || request.service.owner.id === user.id;
+}
+
+function canExecuteRevocation(user: Employee | null, request: AccessRevocationRequest): boolean {
+  if (!user || user.role === "auditor" || request.status !== "pending_action") return false;
+  if (request.employee.id === user.id) return false;
+  return isAdmin(user) || request.service.owner.id === user.id;
+}
+
+function canCancelRevocation(user: Employee | null, request: AccessRevocationRequest): boolean {
+  if (!user || user.role === "auditor") return false;
+  if (request.status !== "pending_approval") return false;
+  if (request.employee.id === user.id) return false;
+  return isAdmin(user) || request.requester?.id === user.id || request.service.owner.id === user.id;
 }
 
 function canDecideReviewItem(
@@ -547,6 +625,7 @@ function App() {
           services,
           requests,
           grants,
+          revocations,
           reviews,
           tasks,
           jobs,
@@ -563,6 +642,7 @@ function App() {
             api<Service[]>("/services", activeToken),
             api<AccessRequest[]>("/access-requests", activeToken),
             api<AccessGrant[]>("/access-grants", activeToken),
+            api<AccessRevocationRequest[]>("/access-revocation-requests", activeToken),
             api<AccessReviewCampaign[]>("/access-review-campaigns", activeToken),
             api<ManualTask[]>("/manual-tasks", activeToken),
             api<ProvisioningJob[]>("/provisioning-jobs", activeToken),
@@ -579,6 +659,7 @@ function App() {
           services,
           requests,
           grants,
+          revocations,
           reviews,
           tasks,
           jobs,
@@ -892,6 +973,7 @@ function App() {
         {section === "grants" && (
           <GrantsView
             grants={data.grants}
+            revocations={data.revocations}
             employees={data.employees}
             services={data.services}
             me={me}
@@ -903,14 +985,23 @@ function App() {
                 }),
               )
             }
-            onRevoke={(grantId, reason) =>
+            onRequestRevoke={(payload) =>
               action(() =>
-                api<AccessGrant>(`/access-grants/${grantId}/revoke`, token, {
+                api<AccessRevocationRequest>("/access-revocation-requests", token, {
                   method: "POST",
-                  body: JSON.stringify({ reason }),
+                  body: JSON.stringify(payload),
                 }),
               )
             }
+          />
+        )}
+        {section === "revocations" && (
+          <RevocationRequestsView
+            requests={data.revocations}
+            me={me}
+            token={token}
+            actionPending={loading}
+            onAction={action}
           />
         )}
         {section === "services" && (
@@ -1195,6 +1286,9 @@ function DashboardView({ data }: { data: AppData }) {
     ["Истекают скоро", data.dashboard?.expiring_grants ?? 0],
     ["Истекшие активные", data.dashboard?.expired_active_grants ?? 0],
     ["К отзыву", data.dashboard?.pending_revocations ?? 0],
+    ["Запросы отзыва", data.dashboard?.open_revocation_requests ?? 0],
+    ["Отзыв: approval", data.dashboard?.revocation_requests_pending_approval ?? 0],
+    ["Отзыв: action", data.dashboard?.revocation_requests_pending_action ?? 0],
     ["Просроченные ротации", data.dashboard?.overdue_secret_rotations ?? 0],
     ["Критичные сервисы", data.dashboard?.critical_services ?? 0],
     ["Вывод из штата", data.dashboard?.open_offboarding_plans ?? 0],
@@ -1535,20 +1629,22 @@ function EmployeesView({
 
 function GrantsView({
   grants,
+  revocations,
   employees,
   services,
   me,
   actionPending,
   onProcessExpirations,
-  onRevoke,
+  onRequestRevoke,
 }: {
   grants: AccessGrant[];
+  revocations: AccessRevocationRequest[];
   employees: Employee[];
   services: Service[];
   me: Employee;
   actionPending: boolean;
   onProcessExpirations: () => Promise<unknown>;
-  onRevoke: (grantId: string, reason: string) => Promise<unknown>;
+  onRequestRevoke: (payload: RevocationCreatePayload) => Promise<unknown>;
 }) {
   const [employeeId, setEmployeeId] = useState("");
   const [serviceId, setServiceId] = useState("");
@@ -1556,8 +1652,15 @@ function GrantsView({
   const [expirationFilter, setExpirationFilter] = useState("");
   const [withinDays, setWithinDays] = useState(7);
   const [revokeIntent, setRevokeIntent] = useState<AccessGrant | null>(null);
-  const [revokeReason, setRevokeReason] = useState("Temporary access expired.");
+  const [revokeReasonCode, setRevokeReasonCode] = useState("manager_request");
+  const [revokeReasonNote, setRevokeReasonNote] = useState("Access no longer required.");
+  const [suppressTargetNotification, setSuppressTargetNotification] = useState(false);
+  const [emergencyRevoke, setEmergencyRevoke] = useState(false);
   const [pendingRevoke, setPendingRevoke] = useState(false);
+  const revokeReasonOptions = revocationReasonOptionsForUser(me);
+  const selectedRevokeReasonCode = revokeReasonOptions.some(([value]) => value === revokeReasonCode)
+    ? revokeReasonCode
+    : revokeReasonOptions[0]?.[0] ?? "manager_request";
   const filteredGrants = grants.filter((grant) => {
     if (employeeId && grant.employee.id !== employeeId) return false;
     if (serviceId && grant.service.id !== serviceId) return false;
@@ -1582,13 +1685,22 @@ function GrantsView({
   const mayProcessExpirations = canProcessExpirations(me, services);
 
   async function confirmRevoke() {
-    if (!revokeIntent || !revokeReason.trim()) return;
+    if (!revokeIntent) return;
     setPendingRevoke(true);
     try {
-      const result = await onRevoke(revokeIntent.id, revokeReason.trim());
+      const result = await onRequestRevoke({
+        grant_id: revokeIntent.id,
+        reason_code: selectedRevokeReasonCode,
+        reason_note: revokeReasonNote.trim(),
+        suppress_target_notification: isAdmin(me) && suppressTargetNotification,
+        emergency: isAdmin(me) && emergencyRevoke,
+      });
       if (result !== undefined) {
         setRevokeIntent(null);
-        setRevokeReason("Temporary access expired.");
+        setRevokeReasonCode("manager_request");
+        setRevokeReasonNote("Access no longer required.");
+        setSuppressTargetNotification(false);
+        setEmergencyRevoke(false);
       }
     } finally {
       setPendingRevoke(false);
@@ -1696,8 +1808,13 @@ function GrantsView({
             <tbody>
               {filteredGrants.map((grant) => {
                 const canRevokeGrant =
-                  canManageGrant(me, grant) &&
+                  canCreateRevocationRequest(me, grant) &&
                   (grant.status === "active" || grant.status === "pending_revocation");
+                const openRevocation = revocations.find(
+                  (request) =>
+                    request.access_grant_id === grant.id &&
+                    ["pending_approval", "pending_action"].includes(request.status),
+                );
                 return (
                   <tr key={grant.id}>
                     <td><strong>{grant.employee.full_name}</strong><span>{grant.employee.email}</span></td>
@@ -1717,6 +1834,11 @@ function GrantsView({
                     </td>
                     <td>
                       {grant.revocation_reason || grant.reason || "—"}
+                      {openRevocation && (
+                        <span>
+                          Запрос: {statusText[openRevocation.status] ?? openRevocation.status}
+                        </span>
+                      )}
                     </td>
                     <td className="row-actions">
                       <IconButton
@@ -1725,11 +1847,10 @@ function GrantsView({
                         disabled={!canRevokeGrant || actionPending}
                         onClick={() => {
                           setRevokeIntent(grant);
-                          setRevokeReason(
-                            grant.status === "pending_revocation"
-                              ? "Temporary access expired."
-                              : "Access no longer required.",
-                          );
+                          setRevokeReasonCode(defaultRevocationReasonCode(me, grant));
+                          setRevokeReasonNote(defaultRevocationReasonNote(me, grant));
+                          setEmergencyRevoke(false);
+                          setSuppressTargetNotification(false);
                         }}
                         variant="danger"
                       />
@@ -1744,7 +1865,7 @@ function GrantsView({
       </Panel>
 
       {revokeIntent && (
-        <Modal title="Отозвать доступ" onClose={() => setRevokeIntent(null)}>
+        <Modal title="Запросить отзыв доступа" onClose={() => setRevokeIntent(null)}>
           <div className="modal-stack">
             <dl className="detail-grid">
               <div><dt>Сотрудник</dt><dd>{revokeIntent.employee.full_name}</dd></div>
@@ -1754,26 +1875,59 @@ function GrantsView({
               <div><dt>Истекает</dt><dd>{grantExpirationLabel(revokeIntent)}</dd></div>
             </dl>
             <label>
-              Причина отзыва
+              Причина
+              <select
+                aria-label="Код причины отзыва"
+                value={selectedRevokeReasonCode}
+                onChange={(event) => setRevokeReasonCode(event.target.value)}
+              >
+                {revokeReasonOptions.map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Комментарий
               <textarea
-                aria-label="Причина отзыва доступа"
-                minLength={3}
-                required
-                value={revokeReason}
-                onChange={(event) => setRevokeReason(event.target.value)}
+                aria-label="Комментарий к отзыву доступа"
+                value={revokeReasonNote}
+                onChange={(event) => setRevokeReasonNote(event.target.value)}
               />
             </label>
+            {isAdmin(me) && (
+              <>
+                <label className="checkbox-line">
+                  <input
+                    checked={suppressTargetNotification}
+                    onChange={(event) => setSuppressTargetNotification(event.target.checked)}
+                    type="checkbox"
+                  />
+                  Не уведомлять сотрудника
+                </label>
+                <label className="checkbox-line">
+                  <input
+                    checked={emergencyRevoke}
+                    onChange={(event) => {
+                      setEmergencyRevoke(event.target.checked);
+                      if (event.target.checked) setRevokeReasonCode("security_risk");
+                    }}
+                    type="checkbox"
+                  />
+                  Экстренный отзыв
+                </label>
+              </>
+            )}
             <div className="modal-actions">
               <button className="text-button" onClick={() => setRevokeIntent(null)} type="button">
                 Отмена
               </button>
               <button
                 className="danger-button"
-                disabled={pendingRevoke || revokeReason.trim().length < 3}
+                disabled={pendingRevoke || revokeReasonOptions.length === 0}
                 onClick={confirmRevoke}
                 type="button"
               >
-                Отозвать
+                {emergencyRevoke ? "Отозвать сейчас" : "Создать запрос"}
               </button>
             </div>
           </div>
@@ -2208,6 +2362,265 @@ function PolicyDecisionList({ request }: { request: AccessRequest }) {
         </div>
       ))}
     </div>
+  );
+}
+
+function RevocationRequestsView({
+  requests,
+  me,
+  token,
+  actionPending,
+  onAction,
+}: {
+  requests: AccessRevocationRequest[];
+  me: Employee;
+  token: string;
+  actionPending: boolean;
+  onAction: <T>(fn: () => Promise<T>) => Promise<T | undefined>;
+}) {
+  const [statusFilter, setStatusFilter] = useState("");
+  const [reasonFilter, setReasonFilter] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("");
+  const [intent, setIntent] = useState<{
+    request: AccessRevocationRequest;
+    action: RevocationDecisionAction;
+  } | null>(null);
+  const [note, setNote] = useState("");
+  const [externalReference, setExternalReference] = useState("");
+  const [pending, setPending] = useState(false);
+
+  const filteredRequests = requests.filter((request) => {
+    if (statusFilter && request.status !== statusFilter) return false;
+    if (reasonFilter && request.reason_code !== reasonFilter) return false;
+    if (sourceFilter && request.source !== sourceFilter) return false;
+    return true;
+  });
+  const statusOptions = Array.from(new Set(requests.map((request) => request.status))).sort();
+  const reasonOptions = Array.from(new Set(requests.map((request) => request.reason_code))).sort();
+  const sourceOptions = Array.from(new Set(requests.map((request) => request.source))).sort();
+
+  function openIntent(request: AccessRevocationRequest, action: RevocationDecisionAction) {
+    setIntent({ request, action });
+    setNote(action === "execute" ? "Revocation completed in target system." : "");
+    setExternalReference("");
+  }
+
+  async function confirm() {
+    if (!intent) return;
+    if (intent.action === "execute" && note.trim().length < 3) return;
+    setPending(true);
+    try {
+      const body =
+        intent.action === "execute"
+          ? {
+              evidence_note: note.trim(),
+              external_reference: externalReference.trim(),
+            }
+          : { note: note.trim() };
+      const result = await onAction(() =>
+        api<AccessRevocationRequest>(
+          `/access-revocation-requests/${intent.request.id}/${intent.action}`,
+          token,
+          {
+            method: "POST",
+            body: JSON.stringify(body),
+          },
+        ),
+      );
+      if (result !== undefined) {
+        setIntent(null);
+        setNote("");
+        setExternalReference("");
+      }
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const actionLabel: Record<RevocationDecisionAction, string> = {
+    approve: "Одобрить",
+    reject: "Отклонить",
+    cancel: "Отменить",
+    execute: "Выполнить",
+  };
+
+  return (
+    <section className="stack">
+      <Panel title="Фильтры отзывов">
+        <div className="filter-grid">
+          <label>
+            Статус
+            <select
+              aria-label="Фильтр отзывов по статусу"
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value)}
+            >
+              <option value="">Все статусы</option>
+              {statusOptions.map((option) => (
+                <option key={option} value={option}>{statusText[option] ?? option}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Причина
+            <select
+              aria-label="Фильтр отзывов по причине"
+              value={reasonFilter}
+              onChange={(event) => setReasonFilter(event.target.value)}
+            >
+              <option value="">Все причины</option>
+              {reasonOptions.map((option) => (
+                <option key={option} value={option}>{revocationReasonText[option] ?? option}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Источник
+            <select
+              aria-label="Фильтр отзывов по источнику"
+              value={sourceFilter}
+              onChange={(event) => setSourceFilter(event.target.value)}
+            >
+              <option value="">Все источники</option>
+              {sourceOptions.map((option) => (
+                <option key={option} value={option}>{revocationSourceText[option] ?? option}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </Panel>
+
+      <Panel title="Запросы на отзыв">
+        <div className="table-wrap">
+          <table className="revocations-table">
+            <thead>
+              <tr>
+                <th>Сотрудник</th>
+                <th>Доступ</th>
+                <th>Статус</th>
+                <th>Причина</th>
+                <th>Источник</th>
+                <th>Запросил</th>
+                <th>Evidence</th>
+                <th aria-label="Действия"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRequests.map((request) => {
+                const apiExecutable = ["api_mock", "vault"].includes(request.service.provisioning_type);
+                return (
+                  <tr key={request.id}>
+                    <td>
+                      <strong>{request.employee.full_name}</strong>
+                      <span>{request.employee.email}</span>
+                    </td>
+                    <td>
+                      <strong>{request.service.name}</strong>
+                      <span>{request.access_level.name} · {provisioningTypeText[request.service.provisioning_type] ?? request.service.provisioning_type}</span>
+                    </td>
+                    <td>
+                      <Badge value={request.status} />
+                      <span>{formatDate(request.requested_at)}</span>
+                    </td>
+                    <td>
+                      {revocationReasonText[request.reason_code] ?? request.reason_code}
+                      {request.reason_note && <span>{request.reason_note}</span>}
+                    </td>
+                    <td>{revocationSourceText[request.source] ?? request.source}</td>
+                    <td>
+                      <strong>{request.requester?.full_name ?? "система"}</strong>
+                      <span>{request.requester?.email ?? "—"}</span>
+                    </td>
+                    <td>
+                      {request.evidence_note || request.decision_note || "—"}
+                      {request.external_reference && <span>{request.external_reference}</span>}
+                    </td>
+                    <td className="row-actions">
+                      <IconButton
+                        label="Одобрить"
+                        icon={<CheckCircle2 size={16} />}
+                        disabled={!canApproveRevocation(me, request) || actionPending}
+                        onClick={() => openIntent(request, "approve")}
+                        variant="primary"
+                      />
+                      <IconButton
+                        label="Отклонить"
+                        icon={<XCircle size={16} />}
+                        disabled={!canApproveRevocation(me, request) || actionPending}
+                        onClick={() => openIntent(request, "reject")}
+                        variant="danger"
+                      />
+                      <IconButton
+                        label="Выполнить"
+                        icon={<Play size={16} />}
+                        disabled={!apiExecutable || !canExecuteRevocation(me, request) || actionPending}
+                        onClick={() => openIntent(request, "execute")}
+                        variant="primary"
+                      />
+                      <IconButton
+                        label="Отменить"
+                        icon={<XCircle size={16} />}
+                        disabled={!canCancelRevocation(me, request) || actionPending}
+                        onClick={() => openIntent(request, "cancel")}
+                        variant="danger"
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          {filteredRequests.length === 0 && <div className="empty-state">Запросы на отзыв не найдены.</div>}
+        </div>
+      </Panel>
+
+      {intent && (
+        <Modal title={`${actionLabel[intent.action]} отзыв`} onClose={() => setIntent(null)}>
+          <div className="modal-stack">
+            <dl className="detail-grid">
+              <div><dt>Сотрудник</dt><dd>{intent.request.employee.full_name}</dd></div>
+              <div><dt>Сервис</dt><dd>{intent.request.service.name}</dd></div>
+              <div><dt>Уровень</dt><dd>{intent.request.access_level.name}</dd></div>
+              <div><dt>Статус</dt><dd><Badge value={intent.request.status} /></dd></div>
+              <div><dt>Причина</dt><dd>{revocationReasonText[intent.request.reason_code] ?? intent.request.reason_code}</dd></div>
+              <div><dt>Источник</dt><dd>{revocationSourceText[intent.request.source] ?? intent.request.source}</dd></div>
+            </dl>
+            <label>
+              {intent.action === "execute" ? "Evidence note" : "Комментарий"}
+              <textarea
+                aria-label={intent.action === "execute" ? "Evidence note" : "Комментарий к отзыву"}
+                required={intent.action === "execute"}
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+              />
+            </label>
+            {intent.action === "execute" && (
+              <label>
+                External reference
+                <input
+                  aria-label="External reference отзыва"
+                  value={externalReference}
+                  onChange={(event) => setExternalReference(event.target.value)}
+                />
+              </label>
+            )}
+            <div className="modal-actions">
+              <button className="text-button" onClick={() => setIntent(null)} type="button">
+                Отмена
+              </button>
+              <button
+                className={intent.action === "reject" || intent.action === "cancel" ? "danger-button" : "primary"}
+                disabled={pending || (intent.action === "execute" && note.trim().length < 3)}
+                onClick={confirm}
+                type="button"
+              >
+                {actionLabel[intent.action]}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </section>
   );
 }
 
@@ -2714,6 +3127,10 @@ function ManualTasksView({
     if (reviewItem) {
       return `${reviewItem.grant.service.name} · ${reviewItem.grant.employee.email}`;
     }
+    const revocation = data.revocations.find((item) => item.id === task.access_revocation_request_id);
+    if (revocation) {
+      return `${revocation.service.name} · ${revocation.employee.email}`;
+    }
     const secret = data.secrets.find((item) => item.id === task.secret_id);
     if (secret) {
       return `${secret.service.name} · ${secret.name}`;
@@ -2847,6 +3264,8 @@ function ManualTasksView({
               {filteredTasks.map((task) => {
                 const actionable = ["open", "in_progress", "escalated"].includes(task.status);
                 const canAct = canMutateTask(me, task, data) && actionable;
+                const linkedRevocationTask =
+                  task.task_type === "revoke_access" && task.access_revocation_request_id !== null;
                 const isOverdue =
                   task.due_at &&
                   actionable &&
@@ -2884,7 +3303,7 @@ function ManualTasksView({
                       <IconButton
                         label="Отклонить"
                         icon={<XCircle size={16} />}
-                        disabled={!canAct || actionPending}
+                        disabled={!canAct || linkedRevocationTask || actionPending}
                         onClick={() => openTaskAction(task, "reject")}
                         variant="danger"
                       />
@@ -2897,7 +3316,7 @@ function ManualTasksView({
                       <IconButton
                         label="Отменить"
                         icon={<XCircle size={16} />}
-                        disabled={!canAct || actionPending}
+                        disabled={!canAct || linkedRevocationTask || actionPending}
                         onClick={() => openTaskAction(task, "cancel")}
                         variant="danger"
                       />

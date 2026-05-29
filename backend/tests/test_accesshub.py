@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError  # noqa: E402
 from sqlalchemy.orm import sessionmaker  # noqa: E402
 
 import app.audit as audit_module  # noqa: E402
+from app import access_revocation_requests as access_revocation_requests_module  # noqa: E402
 from app import provisioning as provisioning_module  # noqa: E402
 from app.approval_policies import backfill_access_request_policies  # noqa: E402
 from app.audit import (  # noqa: E402
@@ -35,11 +36,15 @@ from app.config import get_settings  # noqa: E402
 from app.db import Base, SessionLocal, engine, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.migrations import (  # noqa: E402
+    ACTIVE_GRANT_INDEX_COLUMNS,
     ACTIVE_GRANT_INDEX_NAME,
     AUDIT_CHAIN_INDEX_UNIQUE_INDEX_NAME,
+    OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS,
+    active_grant_index_is_valid,
     backfill_provisioning_jobs,
     boolean_false_literal,
     ensure_audit_chain_index_unique_index,
+    open_access_revocation_request_index_is_valid,
     run_startup_migrations,
 )
 from app.models import (  # noqa: E402
@@ -50,6 +55,10 @@ from app.models import (  # noqa: E402
     AccessReviewCampaignStatus,
     AccessReviewItemDecision,
     AccessReviewReviewerType,
+    AccessRevocationReasonCode,
+    AccessRevocationRequest,
+    AccessRevocationRequestStatus,
+    AccessRevocationSource,
     AuditEvent,
     AuthIdentity,
     AuthProvider,
@@ -58,6 +67,10 @@ from app.models import (  # noqa: E402
     Employee,
     EmployeeStatus,
     GrantStatus,
+    ManualTask,
+    ManualTaskPriority,
+    ManualTaskStatus,
+    ManualTaskType,
     Notification,
     NotificationDelivery,
     ProvisioningJob,
@@ -308,6 +321,87 @@ def create_review_fixture() -> dict[str, Employee | Service | AccessLevel | Acce
         }
 
 
+def create_revocation_fixture(
+    provisioning_type: str = ProvisioningType.MANUAL.value,
+    *,
+    service_name_prefix: str = "Revocation Service",
+    target_role: str = UserRole.EMPLOYEE.value,
+    target_is_admin: bool = False,
+) -> dict[str, Employee | Service | AccessLevel | AccessGrant]:
+    ensure_app_started()
+    suffix = uuid4().hex
+    with SessionLocal() as db:
+        admin = db.scalar(select(Employee).where(Employee.email == "admin@accesshub.local"))
+        assert admin is not None
+        manager = Employee(
+            full_name="Revocation Manager",
+            email=f"revocation-manager-{suffix}@accesshub.local",
+            title="Manager",
+            role=UserRole.MANAGER.value,
+            status=EmployeeStatus.ACTIVE.value,
+            password_hash=hash_password("demo12345"),
+        )
+        owner = Employee(
+            full_name="Revocation Owner",
+            email=f"revocation-owner-{suffix}@accesshub.local",
+            title="Owner",
+            role=UserRole.SERVICE_OWNER.value,
+            status=EmployeeStatus.ACTIVE.value,
+            password_hash=hash_password("demo12345"),
+        )
+        employee = (
+            admin
+            if target_is_admin
+            else Employee(
+                full_name="Revocation Target",
+                email=f"revocation-target-{suffix}@accesshub.local",
+                title="Engineer",
+                role=target_role,
+                status=EmployeeStatus.ACTIVE.value,
+                manager=manager,
+                password_hash=hash_password("demo12345"),
+            )
+        )
+        service = Service(
+            name=f"{service_name_prefix} {suffix}",
+            category="Testing",
+            description="Service used by access revocation tests.",
+            criticality="high",
+            connector_type="manual",
+            provisioning_type=provisioning_type,
+            provisioning_config={"api_token": "must-not-leak"},
+            requires_approval=True,
+            contains_secrets=provisioning_type == ProvisioningType.VAULT.value,
+            owner=owner,
+        )
+        level = AccessLevel(
+            service=service,
+            name="User",
+            description="User access.",
+            risk_score=5,
+        )
+        grant = AccessGrant(
+            employee=employee,
+            service=service,
+            access_level=level,
+            granted_by=admin,
+            reason="Revocation fixture grant.",
+        )
+        db.add_all([manager, owner, service, level, grant])
+        if not target_is_admin:
+            db.add(employee)
+        db.commit()
+        return {
+            "admin": admin,
+            "manager": manager,
+            "owner": owner,
+            "employee": employee,
+            "service": service,
+            "level": level,
+            "grant": grant,
+        }
+
+
 def create_and_activate_review_campaign(
     client: TestClient,
     headers: dict[str, str],
@@ -445,6 +539,196 @@ def test_startup_migration_uses_postgres_boolean_literal_for_false():
 
     assert boolean_false_literal(postgresql_engine) == "FALSE"
     assert boolean_false_literal(sqlite_engine) == "0"
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "status IN ('active', 'pending_revocation')",
+        "(status IN ('pending_revocation', 'active'))",
+        (
+            "((status)::text = ANY ((ARRAY['active'::character varying, "
+            "'pending_revocation'::character varying])::text[]))"
+        ),
+    ],
+)
+def test_active_grant_index_accepts_supported_partial_predicates(predicate):
+    index = {
+        "table_name": "access_grants",
+        "unique": True,
+        "partial": True,
+        "columns": ACTIVE_GRANT_INDEX_COLUMNS,
+        "predicate": predicate,
+    }
+
+    assert active_grant_index_is_valid(index)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "status NOT IN ('active', 'pending_revocation')",
+        "status <> 'active' AND status <> 'pending_revocation'",
+        "status IN ('active', 'pending_revocation', 'revoked')",
+        "status IN ('active')",
+        "grant_status IN ('active', 'pending_revocation')",
+    ],
+)
+def test_active_grant_index_rejects_incompatible_partial_predicates(predicate):
+    index = {
+        "table_name": "access_grants",
+        "unique": True,
+        "partial": True,
+        "columns": ACTIVE_GRANT_INDEX_COLUMNS,
+        "predicate": predicate,
+    }
+
+    assert not active_grant_index_is_valid(index)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "status IN ('pending_approval', 'pending_action')",
+        "(status IN ('pending_action', 'pending_approval'))",
+        (
+            "(status = ANY (ARRAY['pending_approval'::character varying, "
+            "'pending_action'::character varying]::text[]))"
+        ),
+    ],
+)
+def test_open_revocation_request_index_accepts_supported_partial_predicates(predicate):
+    index = {
+        "table_name": "access_revocation_requests",
+        "unique": True,
+        "partial": True,
+        "columns": OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS,
+        "predicate": predicate,
+    }
+
+    assert open_access_revocation_request_index_is_valid(index)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "status NOT IN ('pending_approval', 'pending_action')",
+        "status <> 'pending_approval' AND status <> 'pending_action'",
+        "status IN ('pending_approval', 'pending_action', 'completed')",
+        "status IN ('pending_approval')",
+        "request_status IN ('pending_approval', 'pending_action')",
+    ],
+)
+def test_open_revocation_request_index_rejects_incompatible_partial_predicates(predicate):
+    index = {
+        "table_name": "access_revocation_requests",
+        "unique": True,
+        "partial": True,
+        "columns": OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS,
+        "predicate": predicate,
+    }
+
+    assert not open_access_revocation_request_index_is_valid(index)
+
+
+def test_startup_migration_backfills_pending_revocation_grant_workflow(tmp_path):
+    legacy_db = tmp_path / "legacy-pending-revocation.db"
+    legacy_engine = create_engine(f"sqlite+pysqlite:///{legacy_db}")
+    LegacySession = sessionmaker(
+        bind=legacy_engine,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+    )
+    Base.metadata.create_all(legacy_engine)
+    with LegacySession() as db:
+        owner = Employee(
+            full_name="Legacy Owner",
+            email="legacy-owner@example.test",
+            title="Owner",
+            role=UserRole.SERVICE_OWNER.value,
+            status=EmployeeStatus.ACTIVE.value,
+            password_hash="hash",
+        )
+        employee = Employee(
+            full_name="Legacy Target",
+            email="legacy-target@example.test",
+            title="Engineer",
+            role=UserRole.EMPLOYEE.value,
+            status=EmployeeStatus.ACTIVE.value,
+            password_hash="hash",
+        )
+        service = Service(
+            name="Legacy Manual Revocation",
+            category="Legacy",
+            description="Legacy service with manual revoke.",
+            criticality="high",
+            connector_type="manual",
+            provisioning_type=ProvisioningType.MANUAL.value,
+            provisioning_config={"api_token": "must-not-leak"},
+            requires_approval=True,
+            owner=owner,
+        )
+        level = AccessLevel(
+            service=service,
+            name="User",
+            description="User access.",
+            risk_score=5,
+        )
+        grant = AccessGrant(
+            employee=employee,
+            service=service,
+            access_level=level,
+            granted_by=owner,
+            status=GrantStatus.PENDING_REVOCATION.value,
+            reason="Legacy grant.",
+            revocation_reason="Expiration cleanup token=secret-value",
+            expires_at=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        db.add_all([owner, employee, service, level, grant])
+        db.commit()
+        grant_id = grant.id
+
+    run_startup_migrations(legacy_engine, LegacySession)
+    run_startup_migrations(legacy_engine, LegacySession)
+
+    with LegacySession() as db:
+        requests = list(
+            db.scalars(
+                select(AccessRevocationRequest).where(
+                    AccessRevocationRequest.access_grant_id == grant_id
+                )
+            )
+        )
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant_id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.status == AccessRevocationRequestStatus.PENDING_ACTION.value
+    assert request.source == AccessRevocationSource.EXPIRATION.value
+    assert request.reason_code == AccessRevocationReasonCode.EXPIRED.value
+    assert request.requester_id is None
+    assert len(tasks) == 1
+    assert tasks[0].status == ManualTaskStatus.OPEN.value
+    assert tasks[0].access_revocation_request_id == request.id
+    serialized = json.dumps(
+        {
+            "reason_note": request.reason_note,
+            "policy_snapshot": request.policy_snapshot,
+            "grant_snapshot": request.grant_snapshot,
+            "task_description": tasks[0].description,
+        },
+        default=str,
+    ).lower()
+    assert "must-not-leak" not in serialized
+    assert "secret-value" not in serialized
 
 
 def test_startup_migration_repairs_legacy_provisioning_schema(tmp_path):
@@ -1381,10 +1665,1174 @@ def test_access_review_revoke_marks_pending_revocation_without_provisioning_job(
                 AuditEvent.entity_id == stored_grant.id,
             )
         )
+        revocation_request = db.scalar(
+            select(AccessRevocationRequest).where(
+                AccessRevocationRequest.access_grant_id == stored_grant.id
+            )
+        )
+        assert revocation_request is not None
+        assert revocation_request.source == AccessRevocationSource.ACCESS_REVIEW.value
+        assert revocation_request.reason_code == AccessRevocationReasonCode.CAMPAIGN_DECISION.value
+        assert revocation_request.status == AccessRevocationRequestStatus.PENDING_ACTION.value
     assert notifications_for(
         entity_id=grant.id,
         event_type="access_review.revoke_requested",
     )
+
+
+def test_employee_creates_own_revoke_request_pending_approval_and_cannot_self_approve():
+    fixture = create_revocation_fixture()
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        employee_headers = auth_headers_for_employee(employee)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=employee_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "I no longer need this access.",
+            },
+        )
+        self_approve = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=employee_headers,
+            json={"note": "Self approval should fail."},
+        )
+
+    assert created.status_code == 200
+    assert created.json()["status"] == AccessRevocationRequestStatus.PENDING_APPROVAL.value
+    assert created.json()["source"] == AccessRevocationSource.USER_REQUEST.value
+    assert self_approve.status_code == 403
+    with SessionLocal() as db:
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_grant is not None
+        assert stored_grant.status == GrantStatus.ACTIVE.value
+
+
+def test_manager_revoke_request_owner_approval_marks_grant_pending_revocation():
+    fixture = create_revocation_fixture()
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "Direct report moved teams.",
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves revocation."},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert approved.json()["status"] == AccessRevocationRequestStatus.PENDING_ACTION.value
+    with SessionLocal() as db:
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_grant is not None
+        assert stored_grant.status == GrantStatus.PENDING_REVOCATION.value
+        assert "manager_request" in stored_grant.revocation_reason
+
+
+@pytest.mark.parametrize(
+    "provisioning_type",
+    [
+        ProvisioningType.MANUAL.value,
+        ProvisioningType.INVITE.value,
+        ProvisioningType.HYBRID.value,
+    ],
+)
+def test_manual_revocation_approval_creates_one_revoke_task_without_duplicates(
+    provisioning_type: str,
+):
+    fixture = create_revocation_fixture(provisioning_type)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        first = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        duplicate = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{first.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Approve once."},
+        )
+        after_pending_action = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+
+    assert first.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.json()["id"] == first.json()["id"]
+    assert approved.status_code == 200
+    assert after_pending_action.status_code == 200
+    assert after_pending_action.json()["id"] == first.json()["id"]
+    with SessionLocal() as db:
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant.id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+        assert len(tasks) == 1
+        assert tasks[0].access_revocation_request_id == first.json()["id"]
+
+
+@pytest.mark.parametrize(
+    "provisioning_type",
+    [
+        ProvisioningType.MANUAL.value,
+        ProvisioningType.INVITE.value,
+        ProvisioningType.HYBRID.value,
+    ],
+)
+def test_target_owned_manual_revocation_task_is_assigned_to_security_admin(
+    provisioning_type: str,
+):
+    fixture = create_revocation_fixture(
+        provisioning_type,
+        target_role=UserRole.SERVICE_OWNER.value,
+    )
+    admin = fixture["admin"]
+    manager = fixture["manager"]
+    employee = fixture["employee"]
+    service = fixture["service"]
+    grant = fixture["grant"]
+    with SessionLocal() as db:
+        stored_service = db.get(Service, service.id)
+        assert stored_service is not None
+        stored_service.owner_id = employee.id
+        db.commit()
+
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        admin_headers = auth_headers(client)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=admin_headers,
+            json={"note": "Security approves target-owned service revocation."},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    with SessionLocal() as db:
+        task = db.scalar(
+            select(ManualTask).where(
+                ManualTask.access_revocation_request_id == created.json()["id"],
+                ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+            )
+        )
+        assert task is not None
+        assert task.assignee_id == admin.id
+        assert task.assignee_id != employee.id
+
+
+@pytest.mark.parametrize(
+    "provisioning_type",
+    [
+        ProvisioningType.MANUAL.value,
+        ProvisioningType.INVITE.value,
+        ProvisioningType.HYBRID.value,
+    ],
+)
+def test_pending_revocation_grant_create_returns_pending_action_with_live_manual_task(
+    provisioning_type: str,
+):
+    fixture = create_revocation_fixture(provisioning_type)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        with SessionLocal() as db:
+            stored_grant = db.get(AccessGrant, grant.id)
+            assert stored_grant is not None
+            stored_grant.status = GrantStatus.PENDING_REVOCATION.value
+            stored_grant.revocation_reason = "Legacy pending revocation without request."
+            db.commit()
+
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "Recreate live workflow.",
+            },
+        )
+        canceled = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/cancel",
+            headers=owner_headers,
+            json={"note": "Cancel should fail once action is pending."},
+        )
+        rejected = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/reject",
+            headers=owner_headers,
+            json={"note": "Reject should fail once action is pending."},
+        )
+
+    assert created.status_code == 200
+    assert created.json()["status"] == AccessRevocationRequestStatus.PENDING_ACTION.value
+    assert canceled.status_code == 409
+    assert rejected.status_code == 409
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant.id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+        assert stored_request is not None
+        assert stored_request.status == AccessRevocationRequestStatus.PENDING_ACTION.value
+        assert len(tasks) == 1
+        assert tasks[0].status == ManualTaskStatus.OPEN.value
+        assert tasks[0].access_revocation_request_id == stored_request.id
+
+
+@pytest.mark.parametrize(
+    "terminal_status",
+    [
+        ManualTaskStatus.COMPLETED.value,
+        ManualTaskStatus.REJECTED.value,
+        ManualTaskStatus.CANCELED.value,
+    ],
+)
+def test_terminal_revoke_task_dedupe_key_does_not_reuse_old_task(terminal_status: str):
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with SessionLocal() as db:
+        terminal_task = ManualTask(
+            task_type=ManualTaskType.REVOKE_ACCESS.value,
+            status=terminal_status,
+            title="Old terminal revoke task",
+            description="Already terminal and must not be reused.",
+            assignee_id=owner.id,
+            completed_by_id=owner.id,
+            access_grant_id=grant.id,
+            dedupe_key=f"revoke_access:{grant.id}",
+        )
+        if terminal_status == ManualTaskStatus.COMPLETED.value:
+            terminal_task.completed_at = datetime.now(timezone.utc)
+        elif terminal_status == ManualTaskStatus.REJECTED.value:
+            terminal_task.rejected_at = datetime.now(timezone.utc)
+        else:
+            terminal_task.canceled_at = datetime.now(timezone.utc)
+        db.add(terminal_task)
+        db.commit()
+        terminal_task_id = terminal_task.id
+
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves after old task is terminal."},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    with SessionLocal() as db:
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant.id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+        terminal = db.get(ManualTask, terminal_task_id)
+        live_tasks = [task for task in tasks if task.status == ManualTaskStatus.OPEN.value]
+        assert terminal is not None
+        assert terminal.status == terminal_status
+        assert terminal.access_revocation_request_id is None
+        assert len(tasks) == 2
+        assert len(live_tasks) == 1
+        assert live_tasks[0].id != terminal_task_id
+        assert live_tasks[0].access_revocation_request_id == created.json()["id"]
+        assert live_tasks[0].dedupe_key != terminal.dedupe_key
+
+
+@pytest.mark.parametrize(
+    "provisioning_type",
+    [
+        ProvisioningType.MANUAL.value,
+        ProvisioningType.INVITE.value,
+        ProvisioningType.HYBRID.value,
+    ],
+)
+def test_suppressed_manual_revocation_does_not_notify_target_about_manual_task(
+    provisioning_type: str,
+):
+    fixture = create_revocation_fixture(provisioning_type)
+    owner = fixture["owner"]
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Suppress target notification for investigation.",
+                "suppress_target_notification": True,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves suppressed revocation."},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    with SessionLocal() as db:
+        task = db.scalar(
+            select(ManualTask).where(
+                ManualTask.access_revocation_request_id == created.json()["id"],
+                ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+            )
+        )
+        assert task is not None
+        target_notifications = list(
+            db.scalars(
+                select(Notification).where(
+                    Notification.recipient_id == employee.id,
+                    Notification.entity_id == task.id,
+                    Notification.event_type.like("manual_task.%"),
+                )
+            )
+        )
+        assert target_notifications == []
+
+
+def test_duplicate_create_does_not_downgrade_suppressed_pending_action_revocation():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    admin = fixture["admin"]
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Suppress target notification for investigation.",
+                "suppress_target_notification": True,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves suppressed revocation."},
+        )
+        duplicate = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "Routine manager cleanup.",
+            },
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.json()["id"] == created.json()["id"]
+    assert duplicate.json()["source"] == AccessRevocationSource.SECURITY_REQUEST.value
+    assert duplicate.json()["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+    assert duplicate.json()["reason_note"] == "Suppress target notification for investigation."
+    assert duplicate.json()["suppress_target_notification"] is True
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        assert stored_request is not None
+        assert stored_request.source == AccessRevocationSource.SECURITY_REQUEST.value
+        assert stored_request.reason_code == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert stored_request.reason_note == "Suppress target notification for investigation."
+        assert stored_request.decision_note == "Owner approves suppressed revocation."
+        assert stored_request.requester_id == admin.id
+        assert stored_request.suppress_target_notification is True
+        assert stored_request.priority == ManualTaskPriority.CRITICAL.value
+        assert stored_request.policy_snapshot["actor_role"] == UserRole.SECURITY_ADMIN.value
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant.id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+        assert len(tasks) == 1
+        assert tasks[0].access_revocation_request_id == stored_request.id
+        target_notifications = list(
+            db.scalars(
+                select(Notification).where(
+                    Notification.recipient_id == employee.id,
+                    Notification.entity_id.in_({stored_request.id, tasks[0].id}),
+                )
+            )
+        )
+        assert target_notifications == []
+
+
+def test_pending_revocation_duplicate_promotes_without_overwriting_suppressed_request():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    admin = fixture["admin"]
+    manager = fixture["manager"]
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        manager_headers = auth_headers_for_employee(manager)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Suppressed stale workflow.",
+                "suppress_target_notification": True,
+            },
+        )
+        with SessionLocal() as db:
+            stored_grant = db.get(AccessGrant, grant.id)
+            assert stored_grant is not None
+            stored_grant.status = GrantStatus.PENDING_REVOCATION.value
+            stored_grant.revocation_reason = "Legacy pending revocation after request creation."
+            db.commit()
+
+        duplicate = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "Attempt to replace stale request.",
+            },
+        )
+
+    assert created.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.json()["id"] == created.json()["id"]
+    assert duplicate.json()["status"] == AccessRevocationRequestStatus.PENDING_ACTION.value
+    assert duplicate.json()["source"] == AccessRevocationSource.SECURITY_REQUEST.value
+    assert duplicate.json()["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+    assert duplicate.json()["reason_note"] == "Suppressed stale workflow."
+    assert duplicate.json()["suppress_target_notification"] is True
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        assert stored_request is not None
+        assert stored_request.requester_id == admin.id
+        assert stored_request.source == AccessRevocationSource.SECURITY_REQUEST.value
+        assert stored_request.reason_code == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert stored_request.suppress_target_notification is True
+        assert stored_request.priority == ManualTaskPriority.CRITICAL.value
+        assert stored_request.policy_snapshot["actor_role"] == UserRole.SECURITY_ADMIN.value
+        task = db.scalar(
+            select(ManualTask).where(
+                ManualTask.access_revocation_request_id == stored_request.id,
+                ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+            )
+        )
+        assert task is not None
+        target_notifications = list(
+            db.scalars(
+                select(Notification).where(
+                    Notification.recipient_id == employee.id,
+                    Notification.entity_id.in_({stored_request.id, task.id}),
+                )
+            )
+        )
+        assert target_notifications == []
+
+
+def test_duplicate_emergency_create_completes_suppressed_request_without_overwrite():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    admin = fixture["admin"]
+    owner = fixture["owner"]
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with SessionLocal() as db:
+        duplicate_admin = Employee(
+            full_name="Duplicate Emergency Admin",
+            email=f"duplicate-emergency-admin-{uuid4().hex}@accesshub.local",
+            title="Security Admin",
+            role=UserRole.SECURITY_ADMIN.value,
+            status=EmployeeStatus.ACTIVE.value,
+            password_hash=hash_password("demo12345"),
+        )
+        db.add(duplicate_admin)
+        db.commit()
+
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        owner_headers = auth_headers_for_employee(owner)
+        duplicate_admin_headers = auth_headers_for_employee(duplicate_admin)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Suppress target notification for investigation.",
+                "suppress_target_notification": True,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves suppressed revocation."},
+        )
+        duplicate = client.post(
+            "/access-revocation-requests",
+            headers=duplicate_admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+                "reason_note": "Emergency duplicate must not replace stored metadata.",
+                "emergency": True,
+            },
+        )
+    with SessionLocal() as db:
+        stored_duplicate_admin = db.get(Employee, duplicate_admin.id)
+        assert stored_duplicate_admin is not None
+        stored_duplicate_admin.status = EmployeeStatus.TERMINATED.value
+        db.commit()
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert duplicate.status_code == 200
+    assert duplicate.json()["id"] == created.json()["id"]
+    assert duplicate.json()["status"] == AccessRevocationRequestStatus.COMPLETED.value
+    assert duplicate.json()["source"] == AccessRevocationSource.SECURITY_REQUEST.value
+    assert duplicate.json()["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+    assert duplicate.json()["reason_note"] == "Suppress target notification for investigation."
+    assert duplicate.json()["suppress_target_notification"] is True
+    assert duplicate.json()["policy_snapshot"]["emergency"] is False
+    assert duplicate.json()["requester"]["id"] == admin.id
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_request is not None
+        assert stored_grant is not None
+        assert stored_request.status == AccessRevocationRequestStatus.COMPLETED.value
+        assert stored_request.requester_id == admin.id
+        assert stored_request.requester_id != duplicate_admin.id
+        assert stored_request.source == AccessRevocationSource.SECURITY_REQUEST.value
+        assert stored_request.reason_code == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert stored_request.reason_note == "Suppress target notification for investigation."
+        assert stored_request.suppress_target_notification is True
+        assert stored_request.priority == ManualTaskPriority.CRITICAL.value
+        assert stored_request.policy_snapshot["emergency"] is False
+        assert stored_request.policy_snapshot["actor_role"] == UserRole.SECURITY_ADMIN.value
+        assert stored_grant.status == GrantStatus.REVOKED.value
+        task = db.scalar(
+            select(ManualTask).where(
+                ManualTask.access_revocation_request_id == stored_request.id,
+                ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+            )
+        )
+        assert task is not None
+        assert task.status == ManualTaskStatus.CANCELED.value
+        revoke_event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "access_grant.revoked",
+                AuditEvent.entity_id == grant.id,
+            )
+        )
+        assert revoke_event is not None
+        assert revoke_event.event_metadata["revocation_request_id"] == stored_request.id
+        assert revoke_event.event_metadata["source"] == AccessRevocationSource.SECURITY_REQUEST.value
+        assert revoke_event.event_metadata["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert revoke_event.event_metadata["suppress_target_notification"] is True
+        target_notifications = list(
+            db.scalars(
+                select(Notification).where(
+                    Notification.recipient_id == employee.id,
+                    Notification.entity_id.in_({stored_request.id, stored_grant.id, task.id}),
+                )
+            )
+        )
+        assert target_notifications == []
+
+
+def test_pending_action_revocation_cannot_be_canceled_or_rejected_and_task_stays_live():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves."},
+        )
+        task = next(
+            item
+            for item in client.get("/manual-tasks?type=revoke_access", headers=owner_headers).json()
+            if item["access_grant_id"] == grant.id
+        )
+        canceled = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/cancel",
+            headers=owner_headers,
+            json={"note": "Cancel after approval should fail."},
+        )
+        rejected = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/reject",
+            headers=owner_headers,
+            json={"note": "Reject after approval should fail."},
+        )
+        task_rejected = client.post(
+            f"/manual-tasks/{task['id']}/reject",
+            headers=owner_headers,
+            json={"evidence_note": "Cannot remove access."},
+        )
+        task_canceled = client.post(
+            f"/manual-tasks/{task['id']}/cancel",
+            headers=owner_headers,
+            json={"evidence_note": "Canceling task should fail."},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert canceled.status_code == 409
+    assert rejected.status_code == 409
+    assert task_rejected.status_code == 409
+    assert task_canceled.status_code == 409
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        stored_task = db.get(ManualTask, task["id"])
+        assert stored_request is not None
+        assert stored_grant is not None
+        assert stored_task is not None
+        assert stored_request.status == AccessRevocationRequestStatus.PENDING_ACTION.value
+        assert stored_grant.status == GrantStatus.PENDING_REVOCATION.value
+        assert stored_task.status == ManualTaskStatus.OPEN.value
+
+
+def test_revocation_target_service_owner_cannot_cancel_own_pending_request():
+    fixture = create_revocation_fixture(
+        ProvisioningType.MANUAL.value,
+        target_role=UserRole.SERVICE_OWNER.value,
+    )
+    manager = fixture["manager"]
+    employee = fixture["employee"]
+    service = fixture["service"]
+    grant = fixture["grant"]
+    with SessionLocal() as db:
+        stored_service = db.get(Service, service.id)
+        assert stored_service is not None
+        stored_service.owner_id = employee.id
+        db.commit()
+
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        target_headers = auth_headers_for_employee(employee)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        canceled = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/cancel",
+            headers=target_headers,
+            json={"note": "Target owner should not cancel own revoke."},
+        )
+
+    assert created.status_code == 200
+    assert canceled.status_code == 403
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_request is not None
+        assert stored_grant is not None
+        assert stored_request.status == AccessRevocationRequestStatus.PENDING_APPROVAL.value
+        assert stored_grant.status == GrantStatus.ACTIVE.value
+
+
+def test_revocation_execute_rejects_whitespace_evidence_note():
+    fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves."},
+        )
+        executed = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/execute",
+            headers=owner_headers,
+            json={"evidence_note": "   "},
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert executed.status_code == 422
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_request is not None
+        assert stored_grant is not None
+        assert stored_request.status == AccessRevocationRequestStatus.PENDING_ACTION.value
+        assert stored_grant.status == GrantStatus.PENDING_REVOCATION.value
+
+
+def test_open_revocation_request_insert_conflict_reloads_existing_request():
+    fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    grant_id = fixture["grant"].id
+    manager_id = fixture["manager"].id
+    with SessionLocal() as db:
+        grant = db.get(AccessGrant, grant_id)
+        assert grant is not None
+        existing = AccessRevocationRequest(
+            id=uuid4().hex,
+            access_grant_id=grant.id,
+            employee_id=grant.employee_id,
+            service_id=grant.service_id,
+            access_level_id=grant.access_level_id,
+            requester_id=manager_id,
+            status=AccessRevocationRequestStatus.PENDING_APPROVAL.value,
+            source=AccessRevocationSource.MANAGER_REQUEST.value,
+            reason_code=AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            reason_note="Original open request.",
+            policy_snapshot={},
+            grant_snapshot={},
+        )
+        db.add(existing)
+        db.commit()
+        existing_id = existing.id
+
+    with SessionLocal() as db:
+        grant = db.get(AccessGrant, grant_id)
+        assert grant is not None
+        duplicate = AccessRevocationRequest(
+            id=uuid4().hex,
+            access_grant_id=grant.id,
+            employee_id=grant.employee_id,
+            service_id=grant.service_id,
+            access_level_id=grant.access_level_id,
+            requester_id=manager_id,
+            status=AccessRevocationRequestStatus.PENDING_APPROVAL.value,
+            source=AccessRevocationSource.MANAGER_REQUEST.value,
+            reason_code=AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            reason_note="Concurrent duplicate request.",
+            policy_snapshot={},
+            grant_snapshot={},
+        )
+
+        request, inserted = access_revocation_requests_module.add_open_request_or_reload(db, duplicate)
+
+        assert not inserted
+        assert request.id == existing_id
+        requests = list(
+            db.scalars(
+                select(AccessRevocationRequest).where(
+                    AccessRevocationRequest.access_grant_id == grant_id,
+                    AccessRevocationRequest.status.in_(
+                        {
+                            AccessRevocationRequestStatus.PENDING_APPROVAL.value,
+                            AccessRevocationRequestStatus.PENDING_ACTION.value,
+                        }
+                    ),
+                )
+            )
+        )
+        assert [request.id for request in requests] == [existing_id]
+
+
+def test_completing_revoke_manual_task_finalizes_grant_and_request_with_evidence():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves."},
+        )
+        tasks = client.get("/manual-tasks?type=revoke_access", headers=owner_headers)
+        task = next(item for item in tasks.json() if item["access_grant_id"] == grant.id)
+        completed = client.post(
+            f"/manual-tasks/{task['id']}/complete",
+            headers=owner_headers,
+            json={
+                "evidence_note": "Removed account from SaaS admin console.",
+                "external_reference": "ticket-123",
+            },
+        )
+
+    assert approved.status_code == 200
+    assert completed.status_code == 200
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        stored_task = db.get(ManualTask, task["id"])
+        assert stored_request is not None
+        assert stored_grant is not None
+        assert stored_task is not None
+        assert stored_request.status == AccessRevocationRequestStatus.COMPLETED.value
+        assert stored_request.evidence_note == "Removed account from SaaS admin console."
+        assert stored_request.external_reference == "ticket-123"
+        assert stored_grant.status == GrantStatus.REVOKED.value
+        assert stored_task.status == ManualTaskStatus.COMPLETED.value
+        assert stored_task.evidence_note == "Removed account from SaaS admin console."
+
+
+@pytest.mark.parametrize(
+    "provisioning_type",
+    [ProvisioningType.API_MOCK.value, ProvisioningType.VAULT.value],
+)
+def test_api_mock_and_vault_revocation_requires_execute_and_finalizes(
+    provisioning_type: str,
+):
+    fixture = create_revocation_fixture(provisioning_type)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves."},
+        )
+        tasks = client.get("/manual-tasks?type=revoke_access", headers=owner_headers)
+        executed = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/execute",
+            headers=owner_headers,
+            json={
+                "evidence_note": "API mock revoke succeeded.",
+                "external_reference": "api-run-1",
+            },
+        )
+
+    assert approved.status_code == 200
+    assert approved.json()["status"] == AccessRevocationRequestStatus.PENDING_ACTION.value
+    assert all(item["access_grant_id"] != grant.id for item in tasks.json())
+    assert executed.status_code == 200
+    assert executed.json()["status"] == AccessRevocationRequestStatus.COMPLETED.value
+    with SessionLocal() as db:
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_grant is not None
+        assert stored_grant.status == GrantStatus.REVOKED.value
+
+
+def test_failed_revocation_execute_persists_failed_request_state():
+    fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves."},
+        )
+        with SessionLocal() as db:
+            stored_grant = db.get(AccessGrant, grant.id)
+            assert stored_grant is not None
+            stored_grant.status = GrantStatus.REVOKED.value
+            stored_grant.revoked_at = datetime.now(timezone.utc)
+            stored_grant.revoked_by_id = owner.id
+            db.commit()
+        executed = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/execute",
+            headers=owner_headers,
+            json={
+                "evidence_note": "API revoke attempted after direct revocation.",
+                "external_reference": "api-run-failed",
+            },
+        )
+
+    assert created.status_code == 200
+    assert approved.status_code == 200
+    assert executed.status_code == 409
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        assert stored_request is not None
+        assert stored_request.status == AccessRevocationRequestStatus.FAILED.value
+        assert stored_request.failed_at is not None
+        assert stored_request.evidence_note == "API revoke attempted after direct revocation."
+        failure_event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.entity_id == stored_request.id,
+                AuditEvent.action == "access_revocation_request.failed",
+            )
+        )
+        failure_notification = db.scalar(
+            select(Notification).where(
+                Notification.entity_id == stored_request.id,
+                Notification.event_type == "access_revocation_request.failed",
+            )
+        )
+        assert failure_event is not None
+        assert failure_notification is not None
+
+
+def test_revocation_audit_and_notifications_include_metadata_without_provisioning_config():
+    fixture = create_revocation_fixture(ProvisioningType.VAULT.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Suspicious usage.",
+            },
+        )
+        client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves risky revoke."},
+        )
+        executed = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/execute",
+            headers=owner_headers,
+            json={
+                "evidence_note": "Vault revoke mock completed.",
+                "external_reference": "vault-run-7",
+            },
+        )
+
+    assert created.status_code == 200
+    assert executed.status_code == 200
+    with SessionLocal() as db:
+        grant_event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "access_grant.revoked",
+                AuditEvent.entity_id == grant.id,
+            )
+        )
+        request_events = list(
+            db.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.entity_id == created.json()["id"],
+                    AuditEvent.action.like("access_revocation_request.%"),
+                )
+            )
+        )
+        notifications = list(
+            db.scalars(
+                select(Notification).where(Notification.entity_id == created.json()["id"])
+            )
+        )
+        assert grant_event is not None
+        assert grant_event.event_metadata["revocation_request_id"] == created.json()["id"]
+        assert grant_event.event_metadata["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert grant_event.event_metadata["source"] == AccessRevocationSource.MANAGER_REQUEST.value
+        assert request_events
+        assert notifications
+        serialized = json.dumps(
+            {
+                "request_events": [
+                    {"action": event.action, "metadata": event.event_metadata}
+                    for event in request_events
+                ],
+                "notifications": [
+                    {"event_type": item.event_type, "metadata": item.metadata_json}
+                    for item in notifications
+                ],
+            },
+            default=str,
+        ).lower()
+        assert created.json()["id"] in serialized
+        assert AccessRevocationReasonCode.SECURITY_RISK.value in serialized
+        assert AccessRevocationSource.MANAGER_REQUEST.value in serialized
+        assert "provisioning_config" not in serialized
+        assert "api_token" not in serialized
+        assert "must-not-leak" not in serialized
+
+
+def test_security_admin_emergency_revocation_completes_and_can_suppress_target_notification():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    grant = fixture["grant"]
+    employee = fixture["employee"]
+    own_fixture = create_revocation_fixture(
+        ProvisioningType.MANUAL.value,
+        service_name_prefix="Own Emergency Revocation Service",
+        target_is_admin=True,
+    )
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        emergency = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Compromised account signal.",
+                "suppress_target_notification": True,
+                "emergency": True,
+            },
+        )
+        own_emergency = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": own_fixture["grant"].id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+                "reason_note": "Break-glass own grant cleanup.",
+                "emergency": True,
+            },
+        )
+
+    assert emergency.status_code == 200
+    assert emergency.json()["status"] == AccessRevocationRequestStatus.COMPLETED.value
+    assert emergency.json()["suppress_target_notification"] is True
+    assert own_emergency.status_code == 200
+    assert own_emergency.json()["status"] == AccessRevocationRequestStatus.COMPLETED.value
+    with SessionLocal() as db:
+        stored_grant = db.get(AccessGrant, grant.id)
+        assert stored_grant is not None
+        assert stored_grant.status == GrantStatus.REVOKED.value
+        target_notifications = list(
+            db.scalars(
+                select(Notification).where(
+                    Notification.recipient_id == employee.id,
+                    Notification.entity_id.in_({emergency.json()["id"], grant.id}),
+                )
+            )
+        )
+        assert target_notifications == []
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "access_grant.revoked",
+                AuditEvent.entity_id == grant.id,
+            )
+        )
+        assert event is not None
+        assert event.event_metadata["revocation_request_id"] == emergency.json()["id"]
+        assert event.event_metadata["reason_code"] == AccessRevocationReasonCode.SECURITY_RISK.value
+        assert event.event_metadata["source"] == AccessRevocationSource.SECURITY_REQUEST.value
+        assert event.event_metadata["suppress_target_notification"] is True
 
 
 def test_access_review_complete_cancel_and_terminal_decision_guards():
@@ -1716,6 +3164,61 @@ def test_dashboard_pending_revocations_use_access_grant_visibility_scope():
         assert pending_revocation_risk_count(after_visible[role]) == pending_revocation_risk_count(
             baseline[role]
         ) + 1
+
+
+def test_dashboard_revocation_request_counts_are_scoped_like_grants():
+    visible_fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    hidden_fixture = create_revocation_fixture(
+        ProvisioningType.API_MOCK.value,
+        service_name_prefix="Hidden Revocation Dashboard Service",
+    )
+    manager = visible_fixture["manager"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        admin_headers = auth_headers(client)
+        baseline = client.get("/dashboard", headers=manager_headers).json()
+        visible = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": visible_fixture["grant"].id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        hidden = client.post(
+            "/access-revocation-requests",
+            headers=admin_headers,
+            json={
+                "grant_id": hidden_fixture["grant"].id,
+                "reason_code": AccessRevocationReasonCode.SECURITY_RISK.value,
+            },
+        )
+        after_create = client.get("/dashboard", headers=manager_headers).json()
+        owner_headers = auth_headers_for_employee(visible_fixture["owner"])
+        approved = client.post(
+            f"/access-revocation-requests/{visible.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Approve visible request."},
+        )
+        after_approve = client.get("/dashboard", headers=manager_headers).json()
+
+    assert visible.status_code == 200
+    assert hidden.status_code == 200
+    assert approved.status_code == 200
+    assert after_create["open_revocation_requests"] == baseline["open_revocation_requests"] + 1
+    assert (
+        after_create["revocation_requests_pending_approval"]
+        == baseline["revocation_requests_pending_approval"] + 1
+    )
+    assert after_approve["open_revocation_requests"] == baseline["open_revocation_requests"] + 1
+    assert (
+        after_approve["revocation_requests_pending_action"]
+        == baseline["revocation_requests_pending_action"] + 1
+    )
+    assert any(
+        item["title"] == "Revocation requests pending action"
+        for item in after_approve["risk_items"]
+    )
 
 
 def test_access_grants_normalizes_legacy_null_revocation_reason(tmp_path):
@@ -3015,6 +4518,57 @@ def test_process_expired_access_grants_is_scoped_idempotent_audited_and_notifies
         assert notification is not None
 
 
+def test_expiration_processing_creates_one_revocation_request_idempotently():
+    employee = create_test_employee()
+    with SessionLocal() as db:
+        admin = db.scalar(select(Employee).where(Employee.email == "admin@accesshub.local"))
+        figma = db.scalar(select(Service).where(Service.name == "Figma"))
+        assert admin is not None
+        assert figma is not None
+        level = db.scalar(
+            select(AccessLevel).where(AccessLevel.service_id == figma.id, AccessLevel.name == "Viewer")
+        )
+        assert level is not None
+        grant = AccessGrant(
+            employee_id=employee.id,
+            service_id=figma.id,
+            access_level_id=level.id,
+            granted_by_id=admin.id,
+            status=GrantStatus.ACTIVE.value,
+            reason="Expired grant should create revocation request.",
+            expires_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        db.add(grant)
+        db.commit()
+        grant_id = grant.id
+
+    with TestClient(app) as client:
+        admin_headers = auth_headers(client)
+        first = client.post("/access-expirations/process", headers=admin_headers)
+        second = client.post("/access-expirations/process", headers=admin_headers)
+
+    assert first.status_code == 200
+    assert grant_id in first.json()["grant_ids"]
+    assert second.status_code == 200
+    assert grant_id not in second.json()["grant_ids"]
+    with SessionLocal() as db:
+        requests = list(
+            db.scalars(
+                select(AccessRevocationRequest).where(
+                    AccessRevocationRequest.access_grant_id == grant_id
+                )
+            )
+        )
+        assert len(requests) == 1
+        assert requests[0].source == AccessRevocationSource.EXPIRATION.value
+        assert requests[0].reason_code == AccessRevocationReasonCode.EXPIRED.value
+        assert requests[0].status == AccessRevocationRequestStatus.PENDING_ACTION.value
+        stored_grant = db.get(AccessGrant, grant_id)
+        assert stored_grant is not None
+        assert stored_grant.revocation_reason == "expired | Temporary access expired."
+        assert stored_grant.revocation_reason.count("Temporary access expired.") == 1
+
+
 def test_process_expired_temporary_requests_rejects_and_cancels_open_jobs():
     with TestClient(app) as client:
         admin_headers = auth_headers(client)
@@ -3108,12 +4662,19 @@ def test_revoke_pending_revocation_removes_vault_access_only_after_last_outstand
             service_id=stripe.id,
             access_level_id=stripe_extra.id,
             granted_by_id=admin.id,
-            status=GrantStatus.ACTIVE.value,
-            reason="Second outstanding Stripe access.",
+            status=GrantStatus.PENDING_REVOCATION.value,
+            reason="Second pending Stripe revocation.",
         )
         db.add_all([first_grant, second_grant])
         db.flush()
-        db.add(SecretAccessGrant(secret_id=secret.id, employee_id=employee.id, granted_by_id=admin.id))
+        db.add(
+            SecretAccessGrant(
+                secret_id=secret.id,
+                employee_id=employee.id,
+                access_grant_id=first_grant.id,
+                granted_by_id=admin.id,
+            )
+        )
         db.commit()
         first_grant_id = first_grant.id
         second_grant_id = second_grant.id
@@ -3141,6 +4702,7 @@ def test_revoke_pending_revocation_removes_vault_access_only_after_last_outstand
                 )
             )
             assert secret_grant_after_first is not None
+            assert secret_grant_after_first.access_grant_id == second_grant_id
         second_revoke = client.post(
             f"/access-grants/{second_grant_id}/revoke",
             headers=admin_headers,
@@ -3171,6 +4733,44 @@ def test_revoke_pending_revocation_removes_vault_access_only_after_last_outstand
         )
         assert audit_event is not None
         assert notification is not None
+
+
+def test_direct_access_grant_revoke_closes_open_revocation_request():
+    fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    manager = fixture["manager"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        admin_headers = auth_headers(client)
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        direct = client.post(
+            f"/access-grants/{grant.id}/revoke",
+            headers=admin_headers,
+            json={"reason": "Direct security cleanup."},
+        )
+
+    assert created.status_code == 200
+    assert direct.status_code == 200
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "access_grant.revoked",
+                AuditEvent.entity_id == grant.id,
+            )
+        )
+        assert stored_request is not None
+        assert stored_request.status == AccessRevocationRequestStatus.COMPLETED.value
+        assert stored_request.evidence_note == "Direct security cleanup."
+        assert event is not None
+        assert event.event_metadata["revocation_request_id"] == created.json()["id"]
 
 
 def test_notification_api_scopes_current_user_and_marks_only_own_notification():
@@ -3348,6 +4948,63 @@ def test_auditor_is_read_only():
         )
 
     assert response.status_code == 403
+
+
+def test_auditor_cannot_write_revocations_and_hr_role_change_is_limited():
+    fixture = create_revocation_fixture(ProvisioningType.API_MOCK.value)
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        auditor_headers = auth_headers(client, "auditor@accesshub.local")
+        hr_headers = auth_headers(client, "hr@accesshub.local")
+        admin_headers = auth_headers(client)
+        auditor_create = client.post(
+            "/access-revocation-requests",
+            headers=auditor_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        hr_forbidden_reason = client.post(
+            "/access-revocation-requests",
+            headers=hr_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        hr_created = client.post(
+            "/access-revocation-requests",
+            headers=hr_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.ROLE_CHANGE.value,
+                "reason_note": "Role changed.",
+            },
+        )
+        hr_approve = client.post(
+            f"/access-revocation-requests/{hr_created.json()['id']}/approve",
+            headers=hr_headers,
+            json={"note": "HR cannot approve."},
+        )
+        admin_approve = client.post(
+            f"/access-revocation-requests/{hr_created.json()['id']}/approve",
+            headers=admin_headers,
+            json={"note": "Security approval."},
+        )
+        hr_execute = client.post(
+            f"/access-revocation-requests/{hr_created.json()['id']}/execute",
+            headers=hr_headers,
+            json={"evidence_note": "HR cannot execute."},
+        )
+
+    assert auditor_create.status_code == 403
+    assert hr_forbidden_reason.status_code == 403
+    assert hr_created.status_code == 200
+    assert hr_created.json()["status"] == AccessRevocationRequestStatus.PENDING_APPROVAL.value
+    assert hr_approve.status_code == 403
+    assert admin_approve.status_code == 200
+    assert hr_execute.status_code == 403
 
 
 def test_auditor_cannot_mutate_provisioning_jobs():
@@ -5312,6 +6969,57 @@ def test_offboarding_revokes_pending_revocation_grants():
         assert grant.revoked_at is not None
         assert grant.revoked_by_id == hr_id
         assert "offboarding" in grant.revocation_reason
+
+
+def test_offboarding_completes_open_revocation_requests_and_cancels_revoke_tasks():
+    fixture = create_revocation_fixture(ProvisioningType.MANUAL.value)
+    manager = fixture["manager"]
+    owner = fixture["owner"]
+    employee = fixture["employee"]
+    grant = fixture["grant"]
+    with TestClient(app) as client:
+        manager_headers = auth_headers_for_employee(manager)
+        owner_headers = auth_headers_for_employee(owner)
+        hr_headers = auth_headers(client, "hr@accesshub.local")
+        created = client.post(
+            "/access-revocation-requests",
+            headers=manager_headers,
+            json={
+                "grant_id": grant.id,
+                "reason_code": AccessRevocationReasonCode.MANAGER_REQUEST.value,
+            },
+        )
+        approved = client.post(
+            f"/access-revocation-requests/{created.json()['id']}/approve",
+            headers=owner_headers,
+            json={"note": "Owner approves before offboarding."},
+        )
+        offboarding = client.post(
+            "/lifecycle/offboarding",
+            headers=hr_headers,
+            json={"employee_id": employee.id},
+        )
+
+    assert approved.status_code == 200
+    assert offboarding.status_code == 200
+    with SessionLocal() as db:
+        stored_request = db.get(AccessRevocationRequest, created.json()["id"])
+        stored_grant = db.get(AccessGrant, grant.id)
+        tasks = list(
+            db.scalars(
+                select(ManualTask).where(
+                    ManualTask.access_grant_id == grant.id,
+                    ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+                )
+            )
+        )
+        assert stored_request is not None
+        assert stored_request.status == AccessRevocationRequestStatus.COMPLETED.value
+        assert stored_request.evidence_note
+        assert stored_grant is not None
+        assert stored_grant.status == GrantStatus.REVOKED.value
+        assert tasks
+        assert {task.status for task in tasks} == {ManualTaskStatus.CANCELED.value}
 
 
 def test_offboarding_cancels_open_provisioning_jobs():

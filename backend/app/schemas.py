@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.models import (
     AccessReviewItemDecision,
     AccessReviewReviewerType,
+    AccessRevocationReasonCode,
     ManualTaskPriority,
     ManualTaskType,
     UserRole,
@@ -350,6 +351,43 @@ class AccessGrantRevoke(BaseModel):
     reason: str = Field(default="Access revoked", min_length=3)
 
 
+class AccessRevocationRequestCreate(BaseModel):
+    grant_id: str
+    reason_code: AccessRevocationReasonCode
+    reason_note: str = Field(default="", max_length=2000)
+    suppress_target_notification: bool = False
+    emergency: bool = False
+
+    @field_validator("reason_note")
+    @classmethod
+    def normalize_reason_note(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+
+class AccessRevocationRequestDecision(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+    @field_validator("note")
+    @classmethod
+    def normalize_note(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+
+class AccessRevocationRequestExecute(BaseModel):
+    evidence_note: str = Field(min_length=3, max_length=2000)
+    external_reference: str = Field(default="", max_length=300)
+
+    @field_validator("evidence_note", mode="before")
+    @classmethod
+    def normalize_evidence_note(cls, value: Any) -> Any:
+        return stripped_min_length(value, field_name="evidence_note", min_length=3)
+
+    @field_validator("external_reference")
+    @classmethod
+    def normalize_external_reference(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+
 class ApprovalDecisionOut(BaseModel):
     id: str
     step_key: str
@@ -384,6 +422,53 @@ class AccessRequestOut(BaseModel):
     policy_snapshot: dict[str, Any] | None = None
     approval_decision_summary: dict[str, Any] | None = None
     approval_decisions: list[ApprovalDecisionOut] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AccessRevocationRequestOut(BaseModel):
+    id: str
+    access_grant_id: str
+    status: str
+    source: str
+    reason_code: str
+    reason_note: str = ""
+    priority: str
+    suppress_target_notification: bool
+    policy_snapshot: dict[str, Any] | None = None
+    decision_note: str = ""
+    evidence_note: str = ""
+    external_reference: str = ""
+    access_review_item_id: str | None = None
+    requested_at: datetime
+    approved_at: datetime | None = None
+    rejected_at: datetime | None = None
+    canceled_at: datetime | None = None
+    completed_at: datetime | None = None
+    failed_at: datetime | None = None
+    grant_snapshot: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime
+    requester: EmployeeOut | None = None
+    employee: EmployeeOut
+    service: ServiceOut
+    access_level: AccessLevelOut
+    approved_by: EmployeeOut | None = None
+    rejected_by: EmployeeOut | None = None
+    canceled_by: EmployeeOut | None = None
+    completed_by: EmployeeOut | None = None
+    access_grant: AccessGrantOut
+
+    @field_validator(
+        "reason_note",
+        "decision_note",
+        "evidence_note",
+        "external_reference",
+        mode="before",
+    )
+    @classmethod
+    def normalize_optional_text(cls, value: str | None) -> str:
+        return value or ""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -444,20 +529,40 @@ class ManualTaskComplete(BaseModel):
     evidence_note: str = Field(min_length=3, max_length=2000)
     external_reference: str = Field(default="", max_length=300)
 
+    @field_validator("evidence_note", mode="before")
+    @classmethod
+    def normalize_evidence_note(cls, value: Any) -> Any:
+        return stripped_min_length(value, field_name="evidence_note", min_length=3)
+
 
 class ManualTaskReject(BaseModel):
     evidence_note: str = Field(min_length=3, max_length=2000)
     external_reference: str = Field(default="", max_length=300)
+
+    @field_validator("evidence_note", mode="before")
+    @classmethod
+    def normalize_evidence_note(cls, value: Any) -> Any:
+        return stripped_min_length(value, field_name="evidence_note", min_length=3)
 
 
 class ManualTaskEscalate(BaseModel):
     escalation_reason: str = Field(min_length=3, max_length=2000)
     external_reference: str = Field(default="", max_length=300)
 
+    @field_validator("escalation_reason", mode="before")
+    @classmethod
+    def normalize_escalation_reason(cls, value: Any) -> Any:
+        return stripped_min_length(value, field_name="escalation_reason", min_length=3)
+
 
 class ManualTaskCancel(BaseModel):
     evidence_note: str = Field(default="Canceled", min_length=3, max_length=2000)
     external_reference: str = Field(default="", max_length=300)
+
+    @field_validator("evidence_note", mode="before")
+    @classmethod
+    def normalize_evidence_note(cls, value: Any) -> Any:
+        return stripped_min_length(value, field_name="evidence_note", min_length=3)
 
 
 class ManualTaskOut(BaseModel):
@@ -485,6 +590,7 @@ class ManualTaskOut(BaseModel):
     access_request_id: str | None = None
     access_grant_id: str | None = None
     access_review_item_id: str | None = None
+    access_revocation_request_id: str | None = None
     lifecycle_plan_id: str | None = None
     secret_id: str | None = None
     assignee: EmployeeOut | None = None
@@ -703,6 +809,9 @@ class DashboardOut(BaseModel):
     expiring_grants: int
     expired_active_grants: int
     pending_revocations: int
+    open_revocation_requests: int
+    revocation_requests_pending_approval: int
+    revocation_requests_pending_action: int
     open_manual_tasks: int
     overdue_manual_tasks: int
     my_manual_tasks: int

@@ -122,6 +122,7 @@ export async function mockOidcLogin(providerKey: string, email: string): Promise
       claims: {
         email,
         sub: email,
+        amr: ["mfa"],
       },
     }),
   });

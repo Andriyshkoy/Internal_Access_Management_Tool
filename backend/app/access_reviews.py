@@ -8,6 +8,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app import access_revocation_requests
 from app.audit import audit
 from app.models import (
     AccessGrant,
@@ -16,6 +17,8 @@ from app.models import (
     AccessReviewItem,
     AccessReviewItemDecision,
     AccessReviewReviewerType,
+    AccessRevocationReasonCode,
+    AccessRevocationSource,
     Employee,
     GrantStatus,
     Service,
@@ -405,9 +408,15 @@ def mark_grant_pending_revocation(
 ) -> None:
     grant = item.grant
     previous_status = grant.status
-    if grant.status == GrantStatus.ACTIVE.value:
-        grant.status = GrantStatus.PENDING_REVOCATION.value
-        grant.revocation_reason = note
+    revocation_request = access_revocation_requests.create_or_reuse_pending_action_request(
+        db,
+        grant=grant,
+        actor=actor,
+        source=AccessRevocationSource.ACCESS_REVIEW.value,
+        reason_code=AccessRevocationReasonCode.CAMPAIGN_DECISION.value,
+        reason_note=note,
+        access_review_item_id=item.id,
+    )
     audit(
         db,
         actor,
@@ -418,6 +427,7 @@ def mark_grant_pending_revocation(
         {
             "campaign_id": campaign.id,
             "item_id": item.id,
+            "revocation_request_id": revocation_request.id,
             "previous_status": previous_status,
             "current_status": grant.status,
             "service_id": grant.service_id,
@@ -425,15 +435,6 @@ def mark_grant_pending_revocation(
         },
     )
     publish_access_review_revoke_requested(db, campaign, item, actor)
-    from app.manual_tasks import create_revoke_task_for_grant
-
-    create_revoke_task_for_grant(
-        db,
-        grant,
-        actor,
-        source="access_review",
-        access_review_item_id=item.id,
-    )
 
 
 def decide_item(

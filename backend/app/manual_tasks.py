@@ -16,7 +16,9 @@ from app.models import (
     AccessGrant,
     AccessRequest,
     AccessReviewItem,
+    AccessRevocationRequest,
     Employee,
+    EmployeeStatus,
     GrantStatus,
     ManualTask,
     ManualTaskPriority,
@@ -175,6 +177,19 @@ def manual_task_options():
         .joinedload(Service.owner)
         .joinedload(Employee.department),
         joinedload(ManualTask.access_review_item).joinedload(AccessReviewItem.reviewer),
+        joinedload(ManualTask.access_revocation_request)
+        .joinedload(AccessRevocationRequest.employee)
+        .joinedload(Employee.department),
+        joinedload(ManualTask.access_revocation_request)
+        .joinedload(AccessRevocationRequest.service)
+        .joinedload(Service.owner)
+        .joinedload(Employee.department),
+        joinedload(ManualTask.access_revocation_request)
+        .joinedload(AccessRevocationRequest.access_level),
+        joinedload(ManualTask.access_revocation_request)
+        .joinedload(AccessRevocationRequest.access_grant)
+        .joinedload(AccessGrant.employee)
+        .joinedload(Employee.department),
         joinedload(ManualTask.secret).joinedload(SecretRecord.owner).joinedload(Employee.department),
         joinedload(ManualTask.secret)
         .joinedload(SecretRecord.service)
@@ -195,6 +210,9 @@ def service_owner_filter(user: Employee):
         ManualTask.access_review_item.has(
             AccessReviewItem.grant.has(AccessGrant.service.has(Service.owner_id == user.id))
         ),
+        ManualTask.access_revocation_request.has(
+            AccessRevocationRequest.service.has(Service.owner_id == user.id)
+        ),
         ManualTask.secret.has(SecretRecord.service.has(Service.owner_id == user.id)),
     )
 
@@ -210,6 +228,9 @@ def manager_filter(user: Employee):
         ManualTask.access_grant.has(AccessGrant.employee.has(Employee.manager_id == user.id)),
         ManualTask.access_review_item.has(
             AccessReviewItem.grant.has(AccessGrant.employee.has(Employee.manager_id == user.id))
+        ),
+        ManualTask.access_revocation_request.has(
+            AccessRevocationRequest.employee.has(Employee.manager_id == user.id)
         ),
     )
 
@@ -251,6 +272,8 @@ def linked_grant(task: ManualTask) -> AccessGrant | None:
         return task.access_grant
     if task.access_review_item is not None:
         return task.access_review_item.grant
+    if task.access_revocation_request is not None:
+        return task.access_revocation_request.access_grant
     return None
 
 
@@ -295,6 +318,17 @@ def ensure_actionable(task: ManualTask) -> None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Manual task is not actionable")
 
 
+def ensure_not_terminalizing_linked_revocation_task(task: ManualTask) -> None:
+    if (
+        task.task_type == ManualTaskType.REVOKE_ACCESS.value
+        and task.access_revocation_request_id is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Linked revocation manual tasks must be completed or escalated",
+        )
+
+
 def task_priority_for_service(service: Service | None) -> str:
     if service is None:
         return ManualTaskPriority.MEDIUM.value
@@ -318,6 +352,7 @@ def create_manual_task(
     access_request_id: str | None = None,
     access_grant_id: str | None = None,
     access_review_item_id: str | None = None,
+    access_revocation_request_id: str | None = None,
     lifecycle_plan_id: str | None = None,
     secret_id: str | None = None,
     dedupe_key: str | None = None,
@@ -332,6 +367,10 @@ def create_manual_task(
             .options(*manual_task_options())
         )
         if existing is not None:
+            if access_revocation_request_id and existing.access_revocation_request_id is None:
+                existing.access_revocation_request_id = access_revocation_request_id
+                existing.updated_at = utc_now()
+                db.flush()
             return existing
 
     task = ManualTask(
@@ -348,6 +387,7 @@ def create_manual_task(
         access_request_id=access_request_id,
         access_grant_id=access_grant_id,
         access_review_item_id=access_review_item_id,
+        access_revocation_request_id=access_revocation_request_id,
         lifecycle_plan_id=lifecycle_plan_id,
         secret_id=secret_id,
         dedupe_key=normalized_dedupe_key,
@@ -419,6 +459,21 @@ def manual_revocation_required(service: Service) -> bool:
     return service.provisioning_type in MANUAL_REVOCATION_PROVISIONING_TYPES
 
 
+def eligible_revoke_task_assignee_id(db: Session, grant: AccessGrant) -> str | None:
+    if grant.service.owner_id != grant.employee_id:
+        return grant.service.owner_id
+    return db.scalar(
+        select(Employee.id)
+        .where(
+            Employee.role == UserRole.SECURITY_ADMIN.value,
+            Employee.status == EmployeeStatus.ACTIVE.value,
+            Employee.id != grant.employee_id,
+        )
+        .order_by(Employee.created_at.asc(), Employee.id.asc())
+        .limit(1)
+    )
+
+
 def create_revoke_task_for_grant(
     db: Session,
     grant: AccessGrant,
@@ -426,12 +481,47 @@ def create_revoke_task_for_grant(
     *,
     source: str,
     access_review_item_id: str | None = None,
+    access_revocation_request_id: str | None = None,
     lifecycle_plan_id: str | None = None,
+    notify: bool = True,
 ) -> ManualTask | None:
     if grant.status != GrantStatus.PENDING_REVOCATION.value:
         return None
     if not manual_revocation_required(grant.service):
         return None
+    existing_live_task = db.scalar(
+        select(ManualTask)
+        .where(
+            ManualTask.access_grant_id == grant.id,
+            ManualTask.task_type == ManualTaskType.REVOKE_ACCESS.value,
+            ManualTask.status.in_(ACTIONABLE_TASK_STATUSES),
+        )
+        .options(*manual_task_options())
+        .order_by(ManualTask.created_at.desc(), ManualTask.id.desc())
+        .limit(1)
+    )
+    if existing_live_task is not None:
+        if access_revocation_request_id and existing_live_task.access_revocation_request_id is None:
+            existing_live_task.access_revocation_request_id = access_revocation_request_id
+            existing_live_task.updated_at = utc_now()
+            db.flush()
+        if existing_live_task.assignee_id == grant.employee_id:
+            existing_live_task.assignee_id = eligible_revoke_task_assignee_id(db, grant)
+            existing_live_task.updated_at = utc_now()
+            db.flush()
+        return existing_live_task
+
+    dedupe_key = f"revoke_access:{grant.id}"
+    existing_base_task = db.scalar(
+        select(ManualTask)
+        .where(ManualTask.dedupe_key == dedupe_key)
+        .options(*manual_task_options())
+        .limit(1)
+    )
+    if existing_base_task is not None:
+        request_scope = access_revocation_request_id or new_id()
+        dedupe_key = f"revoke_access:{grant.id}:{request_scope}:{new_id()}"
+
     due_at = grant.expires_at
     if due_at is not None and normalize_utc(due_at) <= utc_now():
         due_at = utc_now()
@@ -445,13 +535,15 @@ def create_revoke_task_for_grant(
         ),
         priority=task_priority_for_service(grant.service),
         due_at=due_at,
-        assignee_id=grant.service.owner_id,
+        assignee_id=eligible_revoke_task_assignee_id(db, grant),
         created_by_id=actor.id if actor else None,
         access_grant_id=grant.id,
         access_review_item_id=access_review_item_id,
+        access_revocation_request_id=access_revocation_request_id,
         lifecycle_plan_id=lifecycle_plan_id,
-        dedupe_key=f"revoke_access:{grant.id}",
+        dedupe_key=dedupe_key,
         actor=actor,
+        notify=notify,
     )
 
 
@@ -528,6 +620,7 @@ def task_audit_metadata(task: ManualTask, extra: dict[str, Any] | None = None) -
         "access_request_id": task.access_request_id,
         "access_grant_id": task.access_grant_id,
         "access_review_item_id": task.access_review_item_id,
+        "access_revocation_request_id": task.access_revocation_request_id,
         "lifecycle_plan_id": task.lifecycle_plan_id,
         "secret_id": task.secret_id,
         "external_reference": task.external_reference,
@@ -602,7 +695,19 @@ def complete_task(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Manual task is not linked to an access grant",
             )
-        revoke_access_grant(db, task.access_grant, actor, sanitize_manual_text(evidence_note))
+        if task.access_revocation_request is not None:
+            from app.access_revocation_requests import complete_with_manual_task
+
+            complete_with_manual_task(
+                db,
+                task.access_revocation_request,
+                task,
+                actor,
+                evidence_note=evidence_note,
+                external_reference=external_reference,
+            )
+        else:
+            revoke_access_grant(db, task.access_grant, actor, sanitize_manual_text(evidence_note))
     elif task.task_type == ManualTaskType.ROTATE_SECRET.value:
         ensure_secret_rotation_completed(task)
 
@@ -636,6 +741,7 @@ def reject_task(
 ) -> ManualTask:
     ensure_can_mutate_task(actor, task)
     ensure_actionable(task)
+    ensure_not_terminalizing_linked_revocation_task(task)
     now = utc_now()
     task.status = ManualTaskStatus.REJECTED.value
     task.rejected_at = now
@@ -704,6 +810,7 @@ def cancel_task(
 ) -> ManualTask:
     ensure_can_mutate_task(actor, task)
     ensure_actionable(task)
+    ensure_not_terminalizing_linked_revocation_task(task)
     now = utc_now()
     task.status = ManualTaskStatus.CANCELED.value
     task.canceled_at = now

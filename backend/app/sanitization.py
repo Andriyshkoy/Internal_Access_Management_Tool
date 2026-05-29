@@ -26,6 +26,9 @@ SENSITIVE_KEY_PARTS = {
 NORMALIZED_SENSITIVE_KEY_PARTS = {
     re.sub(r"[^a-z0-9]+", "", part.lower()) for part in SENSITIVE_KEY_PARTS
 }
+SAFE_METADATA_KEYS = {
+    "reasoncode",
+}
 
 MAX_STRING_LENGTH = 300
 MAX_LIST_ITEMS = 10
@@ -39,6 +42,8 @@ def normalize_sensitive_key(key: str) -> str:
 
 def sensitive_key(key: str) -> bool:
     normalized = normalize_sensitive_key(key)
+    if normalized in SAFE_METADATA_KEYS:
+        return False
     return any(part in normalized for part in NORMALIZED_SENSITIVE_KEY_PARTS)
 
 

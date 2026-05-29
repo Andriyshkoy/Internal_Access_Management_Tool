@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import or_, select
@@ -94,18 +95,18 @@ def remove_vault_access_if_no_outstanding_grant(
     grant: AccessGrant,
     actor: Employee,
 ) -> int:
-    other_active_grant = db.scalar(
+    other_outstanding_grant = db.scalar(
         select(AccessGrant)
         .where(
             AccessGrant.id != grant.id,
             AccessGrant.employee_id == grant.employee_id,
             AccessGrant.service_id == grant.service_id,
-            AccessGrant.status == GrantStatus.ACTIVE.value,
+            AccessGrant.status.in_(OUTSTANDING_GRANT_STATUSES),
         )
         .order_by(AccessGrant.granted_at.desc(), AccessGrant.id.desc())
         .limit(1)
     )
-    if other_active_grant is not None:
+    if other_outstanding_grant is not None:
         linked_secret_grants = list(
             db.scalars(
                 select(SecretAccessGrant)
@@ -118,8 +119,8 @@ def remove_vault_access_if_no_outstanding_grant(
             )
         )
         for secret_grant in linked_secret_grants:
-            secret_grant.access_grant_id = other_active_grant.id
-            secret_grant.expires_at = other_active_grant.expires_at
+            secret_grant.access_grant_id = other_outstanding_grant.id
+            secret_grant.expires_at = other_outstanding_grant.expires_at
         return 0
 
     secret_grants = list(
@@ -154,6 +155,8 @@ def revoke_access_grant(
     reason: str,
     *,
     notify: bool = True,
+    revocation_request: Any | None = None,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> RevokeAccessGrantResult:
     if grant.status not in OUTSTANDING_GRANT_STATUSES:
         raise HTTPException(
@@ -169,6 +172,26 @@ def revoke_access_grant(
     grant.revocation_reason = reason
 
     removed_secret_grants = remove_vault_access_if_no_outstanding_grant(db, grant, actor)
+    metadata = {
+        "previous_status": previous_status,
+        "service_id": grant.service_id,
+        "access_level_id": grant.access_level_id,
+        "request_id": grant.request_id,
+        "removed_secret_grants": removed_secret_grants,
+    }
+    if revocation_request is not None:
+        metadata.update(
+            {
+                "revocation_request_id": revocation_request.id,
+                "reason_code": revocation_request.reason_code,
+                "source": revocation_request.source,
+                "suppress_target_notification": revocation_request.suppress_target_notification,
+                "self_action": actor.id == grant.employee_id,
+            }
+        )
+    if extra_metadata:
+        metadata.update(extra_metadata)
+
     audit(
         db,
         actor,
@@ -176,14 +199,19 @@ def revoke_access_grant(
         "access_grant",
         grant.id,
         f"Revoked {grant.service.name} access for {grant.employee.email}",
-        {
-            "previous_status": previous_status,
-            "service_id": grant.service_id,
-            "access_level_id": grant.access_level_id,
-            "request_id": grant.request_id,
-            "removed_secret_grants": removed_secret_grants,
-        },
+        metadata,
     )
     if notify:
-        publish_access_grant_revoked(db, grant, actor, previous_status, removed_secret_grants)
+        publish_access_grant_revoked(
+            db,
+            grant,
+            actor,
+            previous_status,
+            removed_secret_grants,
+            metadata=metadata,
+            suppress_target_notification=bool(
+                revocation_request is not None
+                and revocation_request.suppress_target_notification
+            ),
+        )
     return RevokeAccessGrantResult(grant=grant, removed_secret_grants=removed_secret_grants)

@@ -105,6 +105,7 @@ def infer_audit_category(action: str, entity_type: str | None = None) -> str:
         "access_expirations": "access_expiration",
         "access_grant": "access_grant",
         "access_request": "access_request",
+        "access_revocation_request": "access_revocation_request",
         "access_review": "access_review",
         "auth": "authentication",
         "connector": "connector",

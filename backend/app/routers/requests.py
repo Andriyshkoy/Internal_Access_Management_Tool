@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app import access_revocation_requests
 from app.access_grants import (
     OUTSTANDING_GRANT_STATUSES,
     ensure_future_expiry,
@@ -19,6 +20,8 @@ from app.models import (
     AccessGrant,
     AccessLevel,
     AccessRequest,
+    AccessRevocationReasonCode,
+    AccessRevocationSource,
     ApprovalDecision,
     ApprovalDecisionValue,
     Employee,
@@ -372,8 +375,14 @@ def process_access_expirations(
     expired_request_ids: list[str] = []
     canceled_job_ids: list[str] = []
     for grant in expired_grants:
-        grant.status = GrantStatus.PENDING_REVOCATION.value
-        grant.expiration_processed_at = now
+        revocation_request = access_revocation_requests.create_or_reuse_pending_action_request(
+            db,
+            grant=grant,
+            actor=current_user,
+            source=AccessRevocationSource.EXPIRATION.value,
+            reason_code=AccessRevocationReasonCode.EXPIRED.value,
+            reason_note="Temporary access expired.",
+        )
         processed_grant_ids.append(grant.id)
         audit(
             db,
@@ -386,18 +395,11 @@ def process_access_expirations(
                 "service_id": grant.service_id,
                 "access_level_id": grant.access_level_id,
                 "request_id": grant.request_id,
+                "revocation_request_id": revocation_request.id,
                 "expires_at": grant.expires_at.isoformat() if grant.expires_at else None,
             },
         )
         publish_access_grant_pending_revocation(db, grant, current_user)
-        from app.manual_tasks import create_revoke_task_for_grant
-
-        create_revoke_task_for_grant(
-            db,
-            grant,
-            current_user,
-            source="expiration",
-        )
 
     for access_request in expired_requests:
         previous_status = access_request.status
@@ -485,6 +487,13 @@ def revoke_grant(
     reason = payload.reason.strip()
     if not reason:
         raise HTTPException(status_code=422, detail="reason is required")
-    revoke_access_grant(db, grant, current_user, reason)
+    open_request = access_revocation_requests.open_request_for_grant(db, grant.id)
+    revoke_access_grant(db, grant, current_user, reason, revocation_request=open_request)
+    access_revocation_requests.complete_after_direct_revoke(
+        db,
+        open_request,
+        current_user,
+        reason=reason,
+    )
     db.commit()
     return get_grant_or_404(db, grant_id, current_user)

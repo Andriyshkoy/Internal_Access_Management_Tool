@@ -10,6 +10,7 @@
 - Audit Hardening.
 - Vault Maturity.
 - Manual Task Workflow.
+- Advanced Revoke Flow.
 
 Цель документа - сохранить направление развития продукта и отмечать, какие roadmap items уже доставлены: что стоит добавить дальше, зачем это бизнесу, какой минимальный scope можно брать в работу и какие риски нужно учитывать.
 
@@ -53,8 +54,8 @@ Access review campaigns позволяют Security или IT запускать
 - backend self-keep guard;
 - duplicate `reviewer_types` rejected with `422`;
 - activation dedupes legacy stored reviewer types to avoid duplicate items/500 errors;
-- review `revoke` marks the internal grant `pending_revocation`;
-- final revocation remains explicit through `/access-grants/{id}/revoke` or offboarding;
+- review `revoke` creates or reuses a pending-action `AccessRevocationRequest` and marks the internal grant `pending_revocation`;
+- final revocation remains explicit through revocation request execution, linked manual task completion, `/access-grants/{id}/revoke` or offboarding;
 - dashboard counters: `active_review_campaigns`, `pending_review_items`, `review_items_needing_investigation`, scoped `pending_revocations`;
 - notifications for review assignments, decisions and revoke requests;
 - metadata/delivery payload sanitization and mock `in_app`/`email_mock`/`slack_mock` delivery rows;
@@ -74,7 +75,7 @@ Access review campaigns позволяют Security или IT запускать
 - reviewer scope должен быть строго backend-enforced;
 - нельзя позволить reviewer подтверждать собственный high-risk access без дополнительного контроля;
 - campaign completion не должна терять unresolved items;
-- `revoke` decision is not a real SaaS deprovisioning action; it only marks the internal grant `pending_revocation`;
+- `revoke` decision is not a real SaaS deprovisioning action; it creates/reuses internal pending-action revocation follow-up and marks the grant `pending_revocation`;
 - notifications remain in-app/mock delivery records, not real email/Slack integrations.
 
 ## 6. SSO / MFA Ready Auth
@@ -299,11 +300,13 @@ Status: delivered.
 - idempotency is required before real integrations;
 - external references must not be trusted as proof without connector result validation.
 
-## 11. Advanced Revoke Flow
+## 11. Advanced Revoke Flow - implemented
 
-### Идея
+Status: delivered.
 
-Feature 4 already added explicit revoke for grants. A more mature revoke flow should turn revocation into a full workflow with request, approval, job, manual/API handling and evidence.
+### Delivered status
+
+Feature 11 реализована как `AccessRevocationRequest` workflow поверх final internal revoke. Раньше grant можно было явно закрыть direct revoke/offboarding; теперь revoke intent проходит отдельный request/approval/action слой с evidence, manual/API handling, dashboard counters и audit trail.
 
 ### Зачем бизнесу
 
@@ -312,27 +315,44 @@ Feature 4 already added explicit revoke for grants. A more mature revoke flow sh
 - separates internal grant state from external SaaS revoke tasks;
 - helps with incident response and least privilege.
 
-### MVP scope
+### Что уже реализовано
 
 - `AccessRevocationRequest`;
-- revoke reasons: `expired`, `manager_request`, `security_risk`, `role_change`, `campaign_decision`;
-- approval policy for revoke where needed;
-- revoke provisioning job or manual task;
-- revoke evidence;
-- notifications for target, requester, owner and security;
-- dashboard for pending revocations.
+- API `/access-revocation-requests`: list/get/create/approve/reject/cancel/execute;
+- statuses: `pending_approval`, `pending_action`, `completed`, `rejected`, `canceled`, `failed`;
+- reason codes: `expired`, `manager_request`, `security_risk`, `role_change`, `campaign_decision`;
+- sources: `user_request`, `manager_request`, `security_request`, `expiration`, `access_review`;
+- normal create starts as `pending_approval`;
+- approve moves request to `pending_action`, marks grant `pending_revocation` and records stable revoke reason context;
+- manual/invite/hybrid services create or reuse live `ManualTask(revoke_access)` follow-up;
+- `api_mock` and `vault` services can execute final internal revoke through the revocation request API;
+- pending-revocation grants get or reuse pending-action requests;
+- startup migration backfills legacy `pending_revocation` grants and live revoke manual tasks where required;
+- duplicate open requests are idempotent and preserve existing source/reason/suppression/security-sensitive metadata;
+- Security Admin emergency path can complete final internal revoke immediately without overwriting existing open request metadata;
+- Security Admin can suppress target notification for security scenarios, and manual-task notifications respect the suppression flag;
+- direct grant revoke/offboarding complete relevant open revocation requests;
+- RBAC and state guards: auditor read-only, HR `role_change` create only, requester/target self-action guards, cancel only from `pending_approval`, `pending_action` must execute/manual-complete/direct-revoke/offboard;
+- dashboard counters: `open_revocation_requests`, `revocation_requests_pending_approval`, `revocation_requests_pending_action`;
+- UI section for revoke requests;
+- audit and notifications for request lifecycle, pending action, completion/failure and emergency/direct/offboarding closure.
 
-### Не делать в MVP
+### Still future hardening
 
 - real external deprovisioning;
 - revocation rollback;
-- mass revoke automation without preview.
+- mass revoke automation with preview/approval;
+- connector-backed revoke retries and richer external status mapping;
+- file attachments for revoke evidence;
+- SLA/escalation policy beyond delivered manual-task workflow.
 
-### Основные риски
+### Основные ограничения delivered scope
 
 - revoke must not be blocked by the same rules as grant approval in security-critical cases;
 - target notification may be suppressed for offboarding/security incidents;
-- vault cleanup must remain conservative.
+- vault cleanup must remain conservative;
+- delivered revoke still updates the internal AccessHub model and vault grants only;
+- there is no background auto-revoke worker, SCIM/OAuth revoke call, rollback or mass automation.
 
 ## 12. Better Dashboard
 
@@ -480,20 +500,19 @@ Feature 4 already added explicit revoke for grants. A more mature revoke flow sh
 
 ## Suggested Implementation Order
 
-Recommended order after delivered Feature 9:
+Recommended order after delivered Feature 11:
 
-1. Advanced Revoke Flow.
-2. Better Dashboard.
-3. Search, Filtering And Pagination.
-4. Admin Settings.
-5. Connector Framework.
-6. Import / Export.
+1. Better Dashboard.
+2. Search, Filtering And Pagination.
+3. Admin Settings.
+4. Connector Framework.
+5. Import / Export.
 
 Reasoning:
 
-- Access review and manual tasks are now delivered and create follow-up signals for advanced revoke flow and dashboard/search improvements.
+- Access review, manual tasks and advanced revoke flow are now delivered and create follow-up signals for dashboard/search improvements.
 - Dashboard/search/settings improve usability and demo quality across all existing modules.
-- SSO/MFA readiness, Audit Hardening, Vault Maturity and Manual Task Workflow are delivered; remaining items are future tracks for revoke workflow depth, connector depth, dashboard/search/settings and import/export.
+- SSO/MFA readiness, Audit Hardening, Vault Maturity, Manual Task Workflow and Advanced Revoke Flow are delivered; remaining items are future tracks for connector depth, dashboard/search/settings, import/export and production hardening.
 
 ## Current Non-Goals
 
@@ -502,6 +521,8 @@ These ideas are intentionally not current implementation claims:
 - real SCIM/OAuth provisioning;
 - real Slack/email delivery;
 - background auto-revoke worker;
+- real external revoke/deprovisioning through SCIM/OAuth;
+- revocation rollback or mass revoke automation;
 - arbitrary policy language;
 - real SSO/MFA provider setup beyond the delivered mock/readiness layer;
 - WORM/SIEM integration, legal-grade signing/notarization and compliance certification;

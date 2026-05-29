@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.access_grants import scope_access_grants
 from app.access_reviews import dashboard_review_counts
+from app.access_revocation_requests import dashboard_revocation_request_counts
 from app.db import get_db
 from app.manual_tasks import dashboard_manual_task_counts
 from app.models import (
@@ -89,6 +90,7 @@ def get_dashboard(
     )
     review_counts = dashboard_review_counts(db, current_user)
     manual_task_counts = dashboard_manual_task_counts(db, current_user)
+    revocation_counts = dashboard_revocation_request_counts(db, current_user)
 
     risk_items = []
     if pending_requests:
@@ -99,6 +101,22 @@ def get_dashboard(
         risk_items.append({"level": "high", "title": "Expired active access grants", "count": expired_active_grants})
     if pending_revocations:
         risk_items.append({"level": "high", "title": "Access pending revocation", "count": pending_revocations})
+    if revocation_counts.revocation_requests_pending_action:
+        risk_items.append(
+            {
+                "level": "high",
+                "title": "Revocation requests pending action",
+                "count": revocation_counts.revocation_requests_pending_action,
+            }
+        )
+    if revocation_counts.revocation_requests_pending_approval:
+        risk_items.append(
+            {
+                "level": "medium",
+                "title": "Revocation requests pending approval",
+                "count": revocation_counts.revocation_requests_pending_approval,
+            }
+        )
     if manual_task_counts.overdue_manual_tasks:
         risk_items.append(
             {
@@ -151,6 +169,9 @@ def get_dashboard(
         expiring_grants=expiring_grants or 0,
         expired_active_grants=expired_active_grants or 0,
         pending_revocations=pending_revocations or 0,
+        open_revocation_requests=revocation_counts.open_revocation_requests,
+        revocation_requests_pending_approval=revocation_counts.revocation_requests_pending_approval,
+        revocation_requests_pending_action=revocation_counts.revocation_requests_pending_action,
         open_manual_tasks=manual_task_counts.open_manual_tasks,
         overdue_manual_tasks=manual_task_counts.overdue_manual_tasks,
         my_manual_tasks=manual_task_counts.my_manual_tasks,

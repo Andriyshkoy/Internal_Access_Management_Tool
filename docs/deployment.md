@@ -18,6 +18,9 @@ Services:
 ## Environment Variables
 
 - `DATABASE_URL`: SQLAlchemy database URL.
+- `POSTGRES_PORT`: local host port for the Compose PostgreSQL service. The container port stays `5432`; use a different host port such as `5433` if local PostgreSQL already uses `5432`.
+- `BACKEND_PORT`: local host port for the Compose backend service. The container port stays `8000`.
+- `FRONTEND_PORT`: local host port for the Compose frontend service. The container port stays `5173`.
 - `JWT_SECRET`: signing secret for access tokens. Use environment-specific random material.
 - `VAULT_MASTER_KEY`: master material used to derive the Fernet vault key. Use environment-specific random material.
 - `ACCESS_TOKEN_EXPIRE_MINUTES`: JWT lifetime.
@@ -42,11 +45,12 @@ The current startup migration helper is intentionally narrow and supports only S
 
 When `AUTO_MIGRATE=true`, startup:
 
-- creates missing tables, including `auth_providers`, `auth_identities`, `auth_sessions`, `provisioning_jobs`, `approval_policies`, `approval_decisions`, `access_review_campaigns`, `access_review_items`, `manual_tasks`, `secret_versions`, `notifications` and `notification_deliveries`;
+- creates missing tables, including `auth_providers`, `auth_identities`, `auth_sessions`, `provisioning_jobs`, `approval_policies`, `approval_decisions`, `access_review_campaigns`, `access_review_items`, `access_revocation_requests`, `manual_tasks`, `secret_versions`, `notifications` and `notification_deliveries`;
 - adds audit hardening columns/indexes to legacy `audit_events`, including category, actor session/provider/MFA context, correlation/idempotency/request context and SHA-256 hash-chain fields;
 - adds legacy-missing service columns for `provisioning_type`, `provisioning_config` and `contains_secrets`;
 - adds legacy-missing request columns for `policy_id`, `policy_name`, `policy_effect`, `policy_snapshot` and `approval_decision_summary`;
 - adds temporary-access columns/indexes, including `access_requests.expires_at`, `access_grants.request_id`, `access_grants.expires_at`, `access_grants.expiration_processed_at`, `access_grants.revoked_by_id` and non-null `access_grants.revocation_reason`;
+- adds access-revocation-request columns/indexes, including request status/source/reason/priority/suppression, policy/grant snapshots, decision/evidence fields, actor timestamps, `manual_tasks.access_revocation_request_id` and the unique open-request guard on pending approval/action requests;
 - adds Vault Maturity columns/indexes for `secret_records`, `secret_versions` and `secret_access_grants`, including current version, rotation-required metadata, last rotated/revealed timestamps, force-rotation-after-reveal, reveal leases/read limits and linked `access_grant_id`;
 - seeds the default approval policies;
 - backfills existing access requests with policy snapshots, decision summaries and safe handling for legacy pending `auto_approve` requests;
@@ -54,13 +58,14 @@ When `AUTO_MIGRATE=true`, startup:
 - backfills demo provisioning settings and creates jobs for already-approved requests;
 - rejects legacy expired temporary pending/approved requests and cancels their non-terminal provisioning jobs during backfill;
 - verifies/creates access-review indexes for campaign status, item campaign/grant/reviewer/decision fields and the unique campaign/grant/reviewer-type guard;
+- verifies/creates access-revocation-request indexes and backfills legacy `pending_revocation` grants into pending-action revocation requests and live revoke manual tasks where required;
 - repairs notification tables by adding missing columns and verifies/creates notification indexes for recipient, event type, entity, created time, delivery channel, delivery created time, delivery notification id and unique dedupe keys;
 - backfills existing audit events into a deterministic application-level hash chain and verifies/creates the unique partial `uq_audit_events_chain_index` index on `audit_events(chain_index) WHERE chain_index IS NOT NULL`;
 - verifies or creates the unique partial index `uq_access_grants_active_identity` on outstanding grants.
 
 Approval-policy backfill uses the same backend policy helper as new requests. Auto-approved legacy requests are approved by the system policy effect and receive a provisioning job, but no arbitrary actor is recorded and no active grant is created until the provisioning engine runs. Pending approval routes are validated during backfill so impossible routes fail visibly instead of becoming dead pending work. Legacy temporary requests that already expired while still pending/approved are rejected, and their open provisioning jobs are canceled.
 
-The audit chain index must be unique on `audit_events(chain_index)` with predicate `chain_index IS NOT NULL`. The outstanding grant index must be unique on `access_grants(employee_id, service_id, access_level_id)` with predicate covering `status IN ('active', 'pending_revocation')`. Startup accepts a valid legacy active-only outstanding-grant index long enough to replace it, and fails if an expected index name exists but has an unrelated shape. Access-review and notification indexes are also shape-checked; startup fails if a named index exists with incompatible columns or uniqueness.
+The audit chain index must be unique on `audit_events(chain_index)` with predicate `chain_index IS NOT NULL`. The outstanding grant index must be unique on `access_grants(employee_id, service_id, access_level_id)` with predicate covering `status IN ('active', 'pending_revocation')`. The open revocation request index must be unique on `access_revocation_requests(access_grant_id)` with predicate covering `status IN ('pending_approval', 'pending_action')`. Startup accepts a valid legacy active-only outstanding-grant index long enough to replace it, and fails if an expected index name exists but has an unrelated shape. Access-review, access-revocation-request and notification indexes are also shape-checked; startup fails if a named index exists with incompatible columns or uniqueness.
 
 For legacy databases with duplicate outstanding grants, remediate before restart:
 
@@ -70,6 +75,15 @@ For legacy databases with duplicate outstanding grants, remediate before restart
 4. Restart with `AUTO_MIGRATE=true` so the helper can create or verify the partial unique index.
 
 Do not bypass this check by dropping data blindly; the invariant is what prevents the provisioning engine from creating duplicate outstanding grants.
+
+For legacy databases with duplicate open revocation requests, remediate before restart:
+
+1. Find duplicate rows with `status IN ('pending_approval', 'pending_action')`, grouped by `access_grant_id`.
+2. Decide which open request remains authoritative, preserving the security-sensitive source/reason/suppression metadata that should govern the grant.
+3. Move extra open rows to a terminal status such as `canceled` or `completed` only after reviewing audit context.
+4. Restart with `AUTO_MIGRATE=true` so the helper can create or verify the open-request partial unique index and backfill any missing live revoke manual tasks.
+
+Do not merge by blindly overwriting request metadata; duplicate handling in the app is intentionally idempotent and metadata-preserving.
 
 ## Audit Hardening Operations
 
@@ -121,9 +135,34 @@ Operational behavior:
 - Audit events and in-app notifications are written.
 - Re-running the endpoint is safe for already-processed rows because the query selects only active expired grants and still-open expired requests.
 
-After processing, operators should review `pending_revocation` grants in the Access Grants view and call `/access-grants/{id}/revoke` where the internal access should be fully closed. Revocation records actor/reason and removes service-linked vault grants only when no other outstanding grant remains for the employee/service.
+After processing, operators should review `pending_revocation` grants and the Revocation Requests view. Expired grants get or reuse a pending-action revocation request. Operators should execute the request for `api_mock`/`vault`, complete the linked revoke manual task for manual/invite/hybrid services, call `/access-grants/{id}/revoke` directly where appropriate, or close the access through offboarding. Final revocation records actor/reason and removes service-linked vault grants only when no other outstanding grant remains for the employee/service.
 
 If production needs timed processing, schedule this endpoint from external infrastructure with a Security Admin service account and a reviewed runbook. Do not describe the MVP as having automatic background revocation or real external SaaS revoke.
+
+## Access Revocation Operations
+
+AccessHub does not run a background revoke worker or call external SCIM/OAuth deprovisioning APIs. The backend exposes explicit revocation request actions:
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"grant_id":"<grant-id>","reason_code":"manager_request","reason_note":"Access no longer required."}' \
+  https://api.accesshub.example.com/access-revocation-requests
+```
+
+Operational behavior:
+
+- Normal active-grant revoke requests start as `pending_approval`.
+- Approve moves the request to `pending_action`, marks the grant `pending_revocation` and creates a live `ManualTask(revoke_access)` for manual/invite/hybrid services.
+- `POST /access-revocation-requests/{id}/execute` finalizes only `api_mock` and `vault` pending-action requests with evidence.
+- Manual/invite/hybrid services are finalized through the linked manual task with evidence and optional external reference.
+- Cancel is allowed only while the request is `pending_approval`; `pending_action` must be executed, manually completed, directly revoked or closed by offboarding.
+- Security Admin can use emergency revoke for immediate final internal revoke and may suppress target notification for security scenarios.
+- Duplicate open requests are intentionally idempotent and preserve existing source/reason/suppression metadata.
+- Direct `/access-grants/{id}/revoke` and offboarding complete relevant open revocation requests.
+
+Boundary for runbooks: do not document this as real SaaS deprovisioning, automatic rollback or mass revoke automation. External account closure still needs production connectors or a reviewed manual runbook outside the MVP.
 
 ## Notification Delivery Behavior
 
@@ -168,7 +207,7 @@ Mock SSO readiness demo:
 - `SEED_DEMO_DATA=true` if using seeded employees
 - optional `AUTH_MFA_REQUIRED=true` only when the mock provider claim can contain an accepted value such as `mfa`, `otp`, `webauthn` or `phishing_resistant`
 
-Mock OIDC maps only existing active employees. It does not create users, raise privileges, validate real IdP tokens, perform code exchange or issue refresh tokens. Normal authorization still uses `Employee.role` from the database.
+The local frontend mock SSO button sends a demo `amr=["mfa"]` claim so the readiness flow can show an MFA-satisfied session when `AUTH_MFA_REQUIRED=true`. Mock OIDC maps only existing active employees. It does not create users, raise privileges, validate real IdP tokens, perform code exchange or issue refresh tokens. Normal authorization still uses `Employee.role` from the database.
 
 Future real OIDC:
 
@@ -189,7 +228,7 @@ docker build \
   frontend
 ```
 
-If frontend and backend are served from the same origin behind a reverse proxy, set `VITE_API_BASE_URL=/api` and route `/api` to the backend. If they are separate origins, set `CORS_ORIGINS` on the backend to the exact frontend URL.
+The production Dockerfile defaults `VITE_API_BASE_URL` to `http://localhost:8000` so a standalone image does not silently send `/api/*` calls to the static Nginx fallback. For real deployments, pass the final browser-visible API origin explicitly. If frontend and backend are served from the same origin behind an external reverse proxy, set `VITE_API_BASE_URL=/api` and route `/api` to the backend in that proxy. The bundled static Nginx config serves the SPA only; it does not proxy API traffic by itself. If frontend and backend are separate origins, set `CORS_ORIGINS` on the backend to the exact frontend URL.
 
 ## Cloud Deployment Notes
 
@@ -213,8 +252,9 @@ For a public demo, leave seed data enabled but use non-sensitive demo-only secre
 - Demo accounts are documented as demo-only and disabled in production plans.
 - Frontend production image notes reference `frontend/Dockerfile.prod`, not the Vite dev-server Dockerfile.
 - Security notes document remaining MVP limits, especially application-level audit integrity boundaries and internal vault key management.
-- Startup migration notes are reviewed before using a legacy database, especially approval-policy backfill, temporary-access columns, access-review tables/indexes, Vault Maturity tables/columns/backfill, stale temporary request handling, notification-index validation, audit hash-chain backfill and duplicate outstanding grant remediation.
+- Startup migration notes are reviewed before using a legacy database, especially approval-policy backfill, temporary-access columns, access-review/access-revocation-request tables/indexes, Vault Maturity tables/columns/backfill, pending-revocation request/task backfill, stale temporary request handling, notification-index validation, audit hash-chain backfill and duplicate outstanding/open-revocation remediation.
 - Temporary access runbook makes clear that `/access-expirations/process` is explicit and no background worker or automatic external revoke is included.
+- Access revocation runbook makes clear that requests/manual tasks/direct revoke/offboarding are internal AccessHub controls, not real SCIM/OAuth deprovisioning, rollback or mass revoke automation.
 - Notification delivery notes make clear that `email_mock` and `slack_mock` do not send external messages.
 - Auth notes make clear that mock OIDC and MFA claim status are readiness/demo features, not production SSO/MFA.
 - Audit notes make clear that hash-chain verification is tamper-evident inside the application database and is not WORM/SIEM/notarized/certified evidence.

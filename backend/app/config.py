@@ -1,8 +1,9 @@
+import json
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PLACEHOLDER_SECRETS = {
     "change-me-in-production",
@@ -26,7 +27,7 @@ class Settings(BaseSettings):
     auth_mode: Literal["demo_password", "oidc_mock", "oidc"] = "demo_password"
     auth_demo_password_enabled: bool = True
     auth_mock_oidc_enabled: bool = True
-    auth_mock_oidc_allowed_domains: list[str] = ["accesshub.local"]
+    auth_mock_oidc_allowed_domains: Annotated[list[str], NoDecode] = ["accesshub.local"]
     auth_mfa_required: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -49,7 +50,8 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             stripped = value.strip()
             if stripped.startswith("["):
-                return value
+                parsed = json.loads(stripped)
+                return parsed if isinstance(parsed, list) else []
             return [item.strip() for item in stripped.split(",") if item.strip()]
         return value
 

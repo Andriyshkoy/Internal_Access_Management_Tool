@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import and_, false, func, or_, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, aliased, joinedload
 
 from app.audit import audit
 from app.db import get_db
@@ -120,8 +120,10 @@ def active_metadata_grant_secret_ids(
     now: datetime | None = None,
 ):
     current_time = now or datetime.now(timezone.utc)
+    linked_secret = aliased(SecretRecord)
     statement = (
         select(SecretAccessGrant.secret_id)
+        .join(linked_secret, SecretAccessGrant.secret_id == linked_secret.id)
         .outerjoin(AccessGrant, SecretAccessGrant.access_grant_id == AccessGrant.id)
         .where(
             SecretAccessGrant.employee_id == user.id,
@@ -137,7 +139,7 @@ def active_metadata_grant_secret_ids(
                     AccessGrant.id.is_not(None),
                     AccessGrant.status == GrantStatus.ACTIVE.value,
                     AccessGrant.employee_id == SecretAccessGrant.employee_id,
-                    AccessGrant.service_id == SecretRecord.service_id,
+                    AccessGrant.service_id == linked_secret.service_id,
                     or_(AccessGrant.expires_at.is_(None), AccessGrant.expires_at > current_time),
                 ),
             ),

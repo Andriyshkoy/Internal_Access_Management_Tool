@@ -65,6 +65,31 @@ class GrantStatus(StrEnum):
     PENDING_REVOCATION = "pending_revocation"
 
 
+class AccessRevocationRequestStatus(StrEnum):
+    PENDING_APPROVAL = "pending_approval"
+    PENDING_ACTION = "pending_action"
+    COMPLETED = "completed"
+    REJECTED = "rejected"
+    CANCELED = "canceled"
+    FAILED = "failed"
+
+
+class AccessRevocationReasonCode(StrEnum):
+    EXPIRED = "expired"
+    MANAGER_REQUEST = "manager_request"
+    SECURITY_RISK = "security_risk"
+    ROLE_CHANGE = "role_change"
+    CAMPAIGN_DECISION = "campaign_decision"
+
+
+class AccessRevocationSource(StrEnum):
+    USER_REQUEST = "user_request"
+    MANAGER_REQUEST = "manager_request"
+    SECURITY_REQUEST = "security_request"
+    EXPIRATION = "expiration"
+    ACCESS_REVIEW = "access_review"
+
+
 class AccessReviewCampaignStatus(StrEnum):
     DRAFT = "draft"
     ACTIVE = "active"
@@ -303,6 +328,71 @@ class AccessGrant(Base):
     revoked_by: Mapped[Employee | None] = relationship(foreign_keys=[revoked_by_id])
 
 
+class AccessRevocationRequest(Base):
+    __tablename__ = "access_revocation_requests"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    access_grant_id: Mapped[str] = mapped_column(ForeignKey("access_grants.id"), index=True)
+    employee_id: Mapped[str] = mapped_column(ForeignKey("employees.id"), index=True)
+    service_id: Mapped[str] = mapped_column(ForeignKey("services.id"), index=True)
+    access_level_id: Mapped[str] = mapped_column(ForeignKey("access_levels.id"), index=True)
+    requester_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(40),
+        default=AccessRevocationRequestStatus.PENDING_APPROVAL.value,
+        index=True,
+    )
+    source: Mapped[str] = mapped_column(String(40), index=True)
+    reason_code: Mapped[str] = mapped_column(String(40), index=True)
+    reason_note: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    priority: Mapped[str] = mapped_column(
+        String(40),
+        default=ManualTaskPriority.MEDIUM.value,
+        server_default=ManualTaskPriority.MEDIUM.value,
+        nullable=False,
+        index=True,
+    )
+    suppress_target_notification: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="0",
+        nullable=False,
+    )
+    policy_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    decision_note: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    evidence_note: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
+    external_reference: Mapped[str] = mapped_column(String(300), default="", server_default="", nullable=False)
+    access_review_item_id: Mapped[str | None] = mapped_column(
+        ForeignKey("access_review_items.id"),
+        nullable=True,
+        index=True,
+    )
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"), nullable=True)
+    rejected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rejected_by_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"), nullable=True)
+    canceled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    canceled_by_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_by_id: Mapped[str | None] = mapped_column(ForeignKey("employees.id"), nullable=True)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    grant_snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    access_grant: Mapped[AccessGrant] = relationship()
+    employee: Mapped[Employee] = relationship(foreign_keys=[employee_id])
+    service: Mapped[Service] = relationship()
+    access_level: Mapped[AccessLevel] = relationship()
+    requester: Mapped[Employee | None] = relationship(foreign_keys=[requester_id])
+    approved_by: Mapped[Employee | None] = relationship(foreign_keys=[approved_by_id])
+    rejected_by: Mapped[Employee | None] = relationship(foreign_keys=[rejected_by_id])
+    canceled_by: Mapped[Employee | None] = relationship(foreign_keys=[canceled_by_id])
+    completed_by: Mapped[Employee | None] = relationship(foreign_keys=[completed_by_id])
+    access_review_item: Mapped[AccessReviewItem | None] = relationship()
+
+
 class AccessReviewCampaign(Base):
     __tablename__ = "access_review_campaigns"
 
@@ -519,6 +609,11 @@ class ManualTask(Base):
         nullable=True,
         index=True,
     )
+    access_revocation_request_id: Mapped[str | None] = mapped_column(
+        ForeignKey("access_revocation_requests.id"),
+        nullable=True,
+        index=True,
+    )
 
     assignee: Mapped[Employee | None] = relationship(foreign_keys=[assignee_id])
     created_by: Mapped[Employee | None] = relationship(foreign_keys=[created_by_id])
@@ -529,6 +624,7 @@ class ManualTask(Base):
     access_review_item: Mapped[AccessReviewItem | None] = relationship()
     lifecycle_plan: Mapped[LifecyclePlan | None] = relationship()
     secret: Mapped[SecretRecord | None] = relationship()
+    access_revocation_request: Mapped[AccessRevocationRequest | None] = relationship()
 
 
 class LifecycleTemplate(Base):

@@ -410,7 +410,8 @@ table {
 .grants-table,
 .jobs-table,
 .reviews-table,
-.review-items-table {
+.review-items-table,
+.revocations-table {
   min-width: 1040px;
 }
 
@@ -468,6 +469,8 @@ td strong {
 
 .badge-draft,
 .badge-pending,
+.badge-pending_approval,
+.badge-pending_action,
 .badge-medium,
 .badge-open,
 .badge-attention,

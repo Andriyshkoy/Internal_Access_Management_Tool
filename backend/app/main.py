@@ -17,6 +17,7 @@ from app.db import SessionLocal, engine
 from app.migrations import run_startup_migrations
 from app.routers import (
     access_reviews,
+    access_revocation_requests,
     audit,
     auth,
     dashboard,
@@ -85,6 +86,7 @@ app.include_router(dashboard.router)
 app.include_router(employees.router)
 app.include_router(services.router)
 app.include_router(requests.router)
+app.include_router(access_revocation_requests.router)
 app.include_router(access_reviews.router)
 app.include_router(provisioning.router)
 app.include_router(lifecycle.router)

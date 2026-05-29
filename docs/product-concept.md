@@ -11,7 +11,7 @@ The first version focuses on four operating questions:
 3. Which access changes are pending or risky?
 4. What happened, when, by whom and why?
 
-The MVP combines an employee directory, service catalog, policy-driven access request queue, provisioning job queue, access review campaigns, lifecycle workflows, encrypted vault metadata and a hardened audit log. This gives business users one place to run onboarding, offboarding and access review without pretending that every external system is already integrated.
+The MVP combines an employee directory, service catalog, policy-driven access request queue, revocation request queue, provisioning job queue, access review campaigns, lifecycle workflows, encrypted vault metadata and a hardened audit log. This gives business users one place to run onboarding, offboarding, revoke follow-up and access review without pretending that every external system is already integrated.
 
 ## MVP Capabilities
 
@@ -21,10 +21,12 @@ The MVP combines an employee directory, service catalog, policy-driven access re
 - Request responses and UI show policy name/effect, approval route, recorded decisions and next step.
 - Provisioning job engine and UI actions for `api_mock`, `manual`, `invite`, `hybrid` and `vault` job types.
 - Manual task workflow for manual/invite/hybrid provisioning, revoke follow-up and operational work, with assignee, due date, evidence, external reference, escalation/reject/cancel/complete actions, notifications and dashboard counters.
-- Temporary access lifecycle: provisioning copies expiry into grants, blocks stale approved requests, dashboard/grant filters expose expiring and expired access, and explicit processing moves expired active grants to `pending_revocation`.
-- Manual revocation flow for active and pending-revocation grants, with revocation actor/reason and conservative vault cleanup/relinking based on remaining active same employee/service access.
+- Temporary access lifecycle: provisioning copies expiry into grants, blocks stale approved requests, dashboard/grant filters expose expiring and expired access, and explicit processing moves expired active grants to `pending_revocation` with pending-action revocation follow-up.
+- Advanced Revoke Flow: `AccessRevocationRequest` workflow over final internal revoke, with create/list/detail/approve/reject/cancel/execute API actions, reason codes, sources, approval-to-action state transition, evidence/external reference capture and dashboard counters for open/pending approval/pending action requests.
+- Manual/invite/hybrid revocation creates live `ManualTask(revoke_access)` follow-up; `api_mock` and `vault` pending-action requests can be executed through the revocation request API. Security Admin emergency revoke can complete immediately without overwriting existing open-request metadata.
+- Duplicate open revocation requests are idempotent and preserve security-sensitive metadata; direct grant revoke and offboarding complete relevant open revocation requests.
 - Access Review Campaigns over active grants, with draft/active/completed/cancelled lifecycle, service-owner and manager review items, `keep`/`revoke`/`needs_investigation` decisions, Security Admin override, Auditor read-only visibility and employee read-only visibility for own access under review.
-- Access-review revoke decisions mark internal grants `pending_revocation`; final revocation still uses explicit grant revoke/offboarding and does not perform external SaaS deprovisioning.
+- Access-review revoke decisions create or reuse pending-action revocation requests and mark internal grants `pending_revocation`; final revocation still requires request execution, linked manual task completion, direct grant revoke or offboarding and does not perform external SaaS deprovisioning.
 - Onboarding plan generation from a role template using the same policy helper as direct access requests.
 - Offboarding plan that revokes active and pending-revocation grants, removes vault grants, rejects open requests, cancels open provisioning jobs and records the action.
 - In-app notification center for request, approval, provisioning, expiration, revocation, access-review, lifecycle and offboarding events, with unread count, mark-read actions and section switching.
@@ -44,6 +46,7 @@ The MVP combines an employee directory, service catalog, policy-driven access re
 - Public exposure or editing of internal provisioning configuration.
 - Background expiration worker, automatic SaaS auto-revoke, renewal/extension workflow for temporary access.
 - Automatic external revoke from access-review campaign decisions.
+- Background revoke worker, SCIM/OAuth deprovisioning, revoke rollback or mass revoke automation.
 - External automatic credential rotation jobs or background secret-rotation scheduler.
 - Real email/Slack sending, WebSocket or push notifications, notification preferences, escalation rules and retry queues.
 - Real WORM storage, SIEM streaming, legal-grade signing/notarization, external cryptographic timestamps or compliance certification.
@@ -53,7 +56,7 @@ The MVP combines an employee directory, service catalog, policy-driven access re
 1. Real SCIM/OAuth connectors for Google Workspace, Slack and GitHub.
 2. Advanced access review evidence and recurring campaign scheduling.
 3. Policy administration, toxic-combination rules and richer exception workflows.
-4. Scheduled runbook integration and reporting for temporary access expiration processing.
+4. Scheduled runbook integration and reporting for temporary access expiration/revocation follow-up.
 5. External vault integration with 1Password, HashiCorp Vault or AWS Secrets Manager.
 6. Production notification delivery with real email/Slack integrations, preferences, escalation rules and retry handling.
 7. External audit evidence hardening such as WORM storage, SIEM streaming, legal-grade signing/notarization and external retention/archive.
@@ -77,3 +80,9 @@ Feature 8 improves the internal encrypted vault workflow without turning AccessH
 Reveal remains the only plaintext path. Auditor cannot reveal; a reveal requires an explicit valid grant, an 8+ character trimmed reason and acknowledgement of sensitive access. Linked vault grants created by provisioning are tied back to `AccessGrant`, and linked reveal access depends on the underlying service access still being active when the link exists.
 
 Rotation is operational metadata plus a manual rotate endpoint that writes the next `SecretVersion`. HashiCorp Vault, AWS Secrets Manager, KMS/HSM-backed custody, envelope encryption, automatic external rotation jobs, break-glass flows and browser/password-manager secret delivery remain future hardening, not delivered claims.
+
+## Advanced Revoke Flow Boundary
+
+The delivered revoke workflow makes access removal auditable inside AccessHub: requests are created, approved or rejected, moved to pending action, executed with evidence or closed through manual tasks/direct revoke/offboarding. `pending_revocation` remains outstanding until final internal revoke.
+
+This is still not external SaaS deprovisioning. The MVP does not call SCIM/OAuth revoke APIs, run a background revoke worker, provide rollback, or automate mass revoke without operator review.

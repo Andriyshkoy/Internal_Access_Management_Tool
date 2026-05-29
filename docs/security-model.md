@@ -24,14 +24,16 @@ Mock OIDC is not production SSO. The MVP does not implement real Okta, Azure AD,
 
 Backend RBAC is enforced for sensitive operations.
 
-- Security Admin: full access management, access review administration and vault authority.
-- HR: employee lifecycle operations and access requests.
-- Manager: can request access for employees and decide assigned manager review items.
-- Service Owner: can approve relevant policy steps, decide owned-service review items, provision and manage secrets for owned services.
-- Employee: can request access for self and read own access under review.
-- Auditor: read-only access to audit/review-oriented views; Auditor cannot reveal vault plaintext.
+- Security Admin: full access management, access revocation workflow, emergency revoke, access review administration and vault authority.
+- HR: employee lifecycle operations, access requests and role-change revocation request creation.
+- Manager: can request access for employees, request revocation in allowed scope and decide assigned manager review items.
+- Service Owner: can approve relevant policy steps, decide owned-service review items, provision/revoke owned-service access and manage secrets for owned services.
+- Employee: can request access for self, request self cleanup revocation and read own access under review.
+- Auditor: read-only access to audit/review-oriented views; Auditor cannot mutate revocation requests or reveal vault plaintext.
 
 The frontend hides disabled actions, but the API remains the source of truth.
+
+MVP catalog visibility is intentionally broad: authenticated users can see the employee directory, service catalog and high-level operational dashboard. Sensitive workflows such as grants, revocation requests, reviews, manual tasks, vault reveal and audit use backend role/scope checks. A stricter production deployment should decide whether directory and dashboard data need department, manager-chain or role-based redaction.
 
 Identity provider role or group claims do not change `Employee.role`. The application role in the database remains authoritative for RBAC. When mock provider claims disagree with the stored role, the backend writes an audit event and can reject the login if provider enforcement is enabled.
 
@@ -120,6 +122,47 @@ Processing rules:
 
 `pending_revocation` is still outstanding access. It blocks a replacement grant for the same employee/service/access-level tuple until the old grant is actually revoked.
 
+## Access Revocation Requests
+
+Advanced Revoke Flow makes revoke intent explicit before final internal revoke.
+
+Request fields and states:
+
+- `AccessRevocationRequest` statuses are `pending_approval`, `pending_action`, `completed`, `rejected`, `canceled` and `failed`.
+- Reason codes are `expired`, `manager_request`, `security_risk`, `role_change` and `campaign_decision`.
+- Sources are `user_request`, `manager_request`, `security_request`, `expiration` and `access_review`.
+- Open requests are `pending_approval` or `pending_action`; a unique open-request guard prevents more than one open request per grant.
+
+Create rules:
+
+- The target grant must be `active` or `pending_revocation`.
+- Auditor and other read-only actors cannot create revocation requests.
+- Security Admin can create in all scope and can use emergency revoke.
+- Only Security Admin can set `suppress_target_notification`.
+- HR can create only `role_change` revocation requests.
+- Employees can request cleanup for their own access.
+- Managers can request revocation for direct reports.
+- Service Owners can request revocation for owned services.
+
+Decision and execution rules:
+
+- Normal active-grant create starts as `pending_approval`.
+- Approve is limited to Security Admin or owning Service Owner and is blocked for requester/target self-action.
+- Approve moves the request to `pending_action`, marks the grant `pending_revocation`, records the stable revocation reason and creates a `ManualTask(revoke_access)` for manual/invite/hybrid services.
+- Reject is allowed only from `pending_approval`.
+- Cancel is allowed only from `pending_approval`; the target employee cannot cancel their own revocation request.
+- `pending_action` cannot be canceled back to open access. It must be executed, completed through the linked manual task, directly revoked or closed by offboarding.
+- Execute is allowed only from `pending_action`, only for `api_mock` and `vault` services, and requires evidence. Manual/invite/hybrid services must be completed through the linked manual task.
+- The target employee cannot execute their own revocation request.
+
+Duplicate and emergency safety:
+
+- Duplicate open request creation is idempotent and returns/reuses the existing open request.
+- Existing open request reason/source/suppression metadata is not overwritten by a later duplicate request.
+- Security Admin emergency revoke can immediately complete final internal revoke; if an open request already exists, emergency completion uses the stored request metadata instead of replacing it.
+- Suppressed target notifications are intended for Security Admin/security scenarios and are respected by revocation-request and manual-task notifications.
+- Startup migration backfills legacy `pending_revocation` grants into pending-action revocation requests and live revoke manual tasks where required.
+
 ## Grant Revoke Safety
 
 `POST /access-grants/{id}/revoke` is a separate, explicit state transition:
@@ -128,6 +171,7 @@ Processing rules:
 - Only `active` and `pending_revocation` grants can be revoked.
 - The request requires a reason.
 - The backend records `revoked_at`, `revoked_by` and `revocation_reason`.
+- Any relevant open revocation request is completed and linked revoke manual tasks are canceled.
 - Audit and notification events are written.
 
 Vault cleanup is conservative. When a grant is revoked, service-linked `SecretAccessGrant` rows for the employee are removed or relinked based on whether another active grant still justifies vault access for the same employee and service. This prevents revoking one access level from accidentally deleting vault access still justified by another active grant, while keeping reveal tied to active linked service access.
@@ -158,12 +202,12 @@ Review item rules:
 
 Revoke safety:
 
-- A review `revoke` decision changes an `active` internal grant to `pending_revocation` and writes audit/notification events.
+- A review `revoke` decision creates or reuses a pending-action revocation request, changes an `active` internal grant to `pending_revocation` and writes audit/notification events.
 - It does not call external Google/Slack/GitHub/Figma APIs and does not remove real external roles or accounts.
-- Final internal revocation remains explicit through `POST /access-grants/{id}/revoke` or offboarding.
+- Final internal revocation remains explicit through revocation request execution, linked manual task completion, direct `POST /access-grants/{id}/revoke` or offboarding.
 - `pending_revocation` remains outstanding and still blocks duplicate grants until final revoke.
 
-Dashboard counts for `active_review_campaigns`, `pending_review_items`, `review_items_needing_investigation` and `pending_revocations` use backend scopes. Non-admin/non-auditor users see counts only for assigned review items or own access under review, and pending revocations use the same access-grant visibility rules as the grants API.
+Dashboard counts for `active_review_campaigns`, `pending_review_items`, `review_items_needing_investigation`, `pending_revocations`, `open_revocation_requests`, `revocation_requests_pending_approval` and `revocation_requests_pending_action` use backend scopes. Non-admin/non-auditor users see counts only for assigned review items or own access under review, pending revocations use the same access-grant visibility rules as the grants API, and revocation request counts use the same scope as the revocation request API.
 
 ## Audit
 
@@ -249,9 +293,10 @@ If legacy data already contains duplicate outstanding grants, startup migration 
 - The current MVP has no dedicated first-admin bootstrap CLI for non-demo environments.
 - Demo seed data creates known accounts and must be disabled outside local review/demo.
 - Provisioning actions are internal/demo workflows and do not change real external SaaS tenant permissions.
-- Temporary access does not auto-revoke in the background. Operators must call `/access-expirations/process` from the UI/API or an external runbook, then explicitly revoke pending-revocation grants or close them through offboarding.
+- Temporary access does not auto-revoke in the background. Operators must call `/access-expirations/process` from the UI/API or an external runbook, then complete the resulting revocation request/manual task, directly revoke pending-revocation grants or close them through offboarding.
 - Grant revoke updates the internal AccessHub model and vault grants only. It does not remove real roles or accounts from external SaaS tenants.
-- Access review campaigns do not include complex certification frameworks, evidence attachments, legal/compliance export formats or automatic external revoke. Review-driven `revoke` marks internal pending revocation only.
+- Access revocation requests update the internal AccessHub model and linked manual tasks only. They do not perform real SCIM/OAuth deprovisioning, run a background worker, provide rollback or automate mass revoke.
+- Access review campaigns do not include complex certification frameworks, evidence attachments, legal/compliance export formats or automatic external revoke. Review-driven `revoke` creates internal pending-action revocation request follow-up only.
 - Notification delivery has no real SMTP, Slack API, WebSocket, mobile push, user preference center or retry queue. The backend stores mock delivery rows and the frontend refreshes notifications on load/actions.
 - Vault rotation is manual metadata/workflow state only; there is no automatic external credential rotation, break-glass workflow or real secret delivery/browser plugin/password manager behavior.
 

@@ -8,6 +8,7 @@ from sqlalchemy import Engine, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, selectinload
 
+from app.access_revocation_requests import backfill_pending_revocation_requests
 from app.approval_policies import (
     backfill_access_request_policies,
     ensure_seed_approval_policies,
@@ -25,6 +26,8 @@ from app.models import (
     AccessRequest,
     AccessReviewCampaign,
     AccessReviewItem,
+    AccessRevocationRequest,
+    AccessRevocationRequestStatus,
     ApprovalDecision,
     ApprovalPolicy,
     AuditEvent,
@@ -148,9 +151,38 @@ MANUAL_TASK_INDEX_DEFINITIONS = (
     ("manual_tasks", "ix_manual_tasks_access_request_id", ("access_request_id",), False),
     ("manual_tasks", "ix_manual_tasks_access_grant_id", ("access_grant_id",), False),
     ("manual_tasks", "ix_manual_tasks_access_review_item_id", ("access_review_item_id",), False),
+    (
+        "manual_tasks",
+        "ix_manual_tasks_access_revocation_request_id",
+        ("access_revocation_request_id",),
+        False,
+    ),
     ("manual_tasks", "ix_manual_tasks_lifecycle_plan_id", ("lifecycle_plan_id",), False),
     ("manual_tasks", "ix_manual_tasks_secret_id", ("secret_id",), False),
     ("manual_tasks", "uq_manual_tasks_dedupe_key", ("dedupe_key",), True),
+)
+ACCESS_REVOCATION_REQUEST_INDEX_DEFINITIONS = (
+    ("access_revocation_requests", "ix_arr_access_grant_id", ("access_grant_id",), False),
+    ("access_revocation_requests", "ix_arr_employee_id", ("employee_id",), False),
+    ("access_revocation_requests", "ix_arr_service_id", ("service_id",), False),
+    ("access_revocation_requests", "ix_arr_access_level_id", ("access_level_id",), False),
+    ("access_revocation_requests", "ix_arr_requester_id", ("requester_id",), False),
+    ("access_revocation_requests", "ix_arr_status", ("status",), False),
+    ("access_revocation_requests", "ix_arr_source", ("source",), False),
+    ("access_revocation_requests", "ix_arr_reason_code", ("reason_code",), False),
+    ("access_revocation_requests", "ix_arr_priority", ("priority",), False),
+    ("access_revocation_requests", "ix_arr_access_review_item_id", ("access_review_item_id",), False),
+    ("access_revocation_requests", "ix_arr_requested_at", ("requested_at",), False),
+)
+OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME = "uq_access_revocation_requests_open_grant"
+OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS = ("access_grant_id",)
+OPEN_ACCESS_REVOCATION_REQUEST_INDEX_PREDICATE = (
+    "status IN ('pending_approval', 'pending_action')"
+)
+OPEN_ACCESS_REVOCATION_REQUEST_INDEX_REMEDIATION = (
+    f"Drop or recreate {OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME} as a unique partial index on "
+    "access_revocation_requests(access_grant_id) where status is pending_approval or pending_action, "
+    "then restart the application."
 )
 
 
@@ -171,6 +203,7 @@ def run_startup_migrations(
     NotificationDelivery.__table__.create(bind=bind, checkfirst=True)
     AccessReviewCampaign.__table__.create(bind=bind, checkfirst=True)
     AccessReviewItem.__table__.create(bind=bind, checkfirst=True)
+    AccessRevocationRequest.__table__.create(bind=bind, checkfirst=True)
     SecretVersion.__table__.create(bind=bind, checkfirst=True)
     ManualTask.__table__.create(bind=bind, checkfirst=True)
 
@@ -180,6 +213,7 @@ def run_startup_migrations(
         ensure_access_expiration_columns(connection)
         ensure_notification_tables(connection)
         ensure_access_review_tables(connection)
+        ensure_access_revocation_request_tables(connection)
         ensure_auth_tables(connection)
         ensure_audit_tables(connection)
         ensure_vault_maturity_tables(connection)
@@ -195,6 +229,7 @@ def run_startup_migrations(
         backfill_provisioning_jobs(db)
         backfill_secret_versions(db)
         backfill_manual_tasks_for_waiting_jobs(db)
+        backfill_pending_revocation_requests(db)
         db.commit()
 
     with bind.begin() as connection:
@@ -586,6 +621,7 @@ def ensure_manual_task_tables(connection) -> None:
             "access_request_id": "VARCHAR(32)",
             "access_grant_id": "VARCHAR(32)",
             "access_review_item_id": "VARCHAR(32)",
+            "access_revocation_request_id": "VARCHAR(32)",
             "lifecycle_plan_id": "VARCHAR(32)",
             "secret_id": "VARCHAR(32)",
         },
@@ -599,6 +635,221 @@ def ensure_manual_task_tables(connection) -> None:
         connection.execute(text("UPDATE manual_tasks SET escalation_reason = '' WHERE escalation_reason IS NULL"))
     for table_name, index_name, columns, unique in MANUAL_TASK_INDEX_DEFINITIONS:
         ensure_index(connection, table_name, index_name, columns, unique=unique)
+
+
+def ensure_access_revocation_request_tables(connection) -> None:
+    timestamp = timestamp_type(connection)
+    ensure_table_columns(
+        connection,
+        "access_revocation_requests",
+        {
+            "id": "VARCHAR(32)",
+            "access_grant_id": "VARCHAR(32)",
+            "employee_id": "VARCHAR(32)",
+            "service_id": "VARCHAR(32)",
+            "access_level_id": "VARCHAR(32)",
+            "requester_id": "VARCHAR(32)",
+            "status": "VARCHAR(40)",
+            "source": "VARCHAR(40)",
+            "reason_code": "VARCHAR(40)",
+            "reason_note": "TEXT NOT NULL DEFAULT ''",
+            "priority": "VARCHAR(40) NOT NULL DEFAULT 'medium'",
+            "suppress_target_notification": f"BOOLEAN NOT NULL DEFAULT {boolean_false_literal(connection)}",
+            "policy_snapshot": "JSON",
+            "decision_note": "TEXT NOT NULL DEFAULT ''",
+            "evidence_note": "TEXT NOT NULL DEFAULT ''",
+            "external_reference": "VARCHAR(300) NOT NULL DEFAULT ''",
+            "access_review_item_id": "VARCHAR(32)",
+            "requested_at": timestamp,
+            "approved_at": timestamp,
+            "approved_by_id": "VARCHAR(32)",
+            "rejected_at": timestamp,
+            "rejected_by_id": "VARCHAR(32)",
+            "canceled_at": timestamp,
+            "canceled_by_id": "VARCHAR(32)",
+            "completed_at": timestamp,
+            "completed_by_id": "VARCHAR(32)",
+            "failed_at": timestamp,
+            "grant_snapshot": "JSON",
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        },
+    )
+    if table_exists(connection, "access_revocation_requests"):
+        connection.execute(
+            text(
+                "UPDATE access_revocation_requests "
+                f"SET status = '{AccessRevocationRequestStatus.PENDING_APPROVAL.value}' "
+                "WHERE status IS NULL"
+            )
+        )
+        connection.execute(text("UPDATE access_revocation_requests SET reason_note = '' WHERE reason_note IS NULL"))
+        connection.execute(text("UPDATE access_revocation_requests SET priority = 'medium' WHERE priority IS NULL"))
+        connection.execute(
+            text(
+                "UPDATE access_revocation_requests "
+                f"SET suppress_target_notification = {boolean_false_literal(connection)} "
+                "WHERE suppress_target_notification IS NULL"
+            )
+        )
+        connection.execute(text("UPDATE access_revocation_requests SET decision_note = '' WHERE decision_note IS NULL"))
+        connection.execute(text("UPDATE access_revocation_requests SET evidence_note = '' WHERE evidence_note IS NULL"))
+        connection.execute(
+            text("UPDATE access_revocation_requests SET external_reference = '' WHERE external_reference IS NULL")
+        )
+    for table_name, index_name, columns, unique in ACCESS_REVOCATION_REQUEST_INDEX_DEFINITIONS:
+        ensure_index(connection, table_name, index_name, columns, unique=unique)
+    ensure_open_access_revocation_request_index(connection)
+
+
+def ensure_open_access_revocation_request_index(connection) -> None:
+    if not table_exists(connection, "access_revocation_requests"):
+        return
+    validate_supported_dialect(connection.dialect.name, "access revocation request open index")
+    missing_columns = set(OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS + ("status",)) - column_names(
+        connection,
+        "access_revocation_requests",
+    )
+    if missing_columns:
+        raise RuntimeError(
+            "Cannot create open access revocation request unique index because "
+            f"access_revocation_requests is missing columns: {', '.join(sorted(missing_columns))}."
+        )
+
+    named_index = get_open_access_revocation_request_index_details(connection)
+    if named_index is not None:
+        if open_access_revocation_request_index_is_valid(named_index):
+            return
+        raise RuntimeError(
+            f"Existing index {OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME} on "
+            f"access_revocation_requests has an incompatible shape. "
+            f"{OPEN_ACCESS_REVOCATION_REQUEST_INDEX_REMEDIATION}"
+        )
+
+    if has_duplicate_open_access_revocation_requests(connection):
+        raise RuntimeError(
+            "Duplicate open access revocation requests exist; cannot create unique open request index. "
+            f"{OPEN_ACCESS_REVOCATION_REQUEST_INDEX_REMEDIATION}"
+        )
+
+    try:
+        connection.execute(
+            text(
+                f"""
+                CREATE UNIQUE INDEX {OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME}
+                ON access_revocation_requests (access_grant_id)
+                WHERE status IN ('pending_approval', 'pending_action')
+                """
+            )
+        )
+    except DBAPIError as exc:
+        raise RuntimeError(
+            "Failed to create access revocation open request unique index. "
+            f"{OPEN_ACCESS_REVOCATION_REQUEST_INDEX_REMEDIATION}"
+        ) from exc
+
+
+def get_open_access_revocation_request_index_details(connection) -> dict[str, Any] | None:
+    if connection.dialect.name == "sqlite":
+        indexes = connection.execute(text("PRAGMA index_list('access_revocation_requests')")).mappings().all()
+        index = next(
+            (item for item in indexes if item["name"] == OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME),
+            None,
+        )
+        if index is None:
+            return None
+        columns = connection.execute(
+            text(f"PRAGMA index_info('{OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME}')")
+        ).mappings().all()
+        definition = connection.execute(
+            text(
+                """
+                SELECT sql
+                FROM sqlite_master
+                WHERE type = 'index' AND name = :index_name
+                """
+            ),
+            {"index_name": OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME},
+        ).scalar_one_or_none()
+        return {
+            "columns": tuple(column["name"] for column in columns),
+            "partial": bool(index["partial"]),
+            "predicate": extract_sqlite_index_predicate(definition or ""),
+            "table_name": "access_revocation_requests",
+            "unique": bool(index["unique"]),
+        }
+    if connection.dialect.name == "postgresql":
+        row = connection.execute(
+            text(
+                """
+                SELECT
+                    table_class.relname AS table_name,
+                    index_data.indisunique AS unique,
+                    index_data.indpred IS NOT NULL AS partial,
+                    pg_get_expr(index_data.indpred, index_data.indrelid) AS predicate,
+                    ARRAY(
+                        SELECT attribute.attname
+                        FROM unnest(index_data.indkey) WITH ORDINALITY AS index_key(attnum, ordinality)
+                        JOIN pg_attribute AS attribute
+                            ON attribute.attrelid = table_class.oid
+                            AND attribute.attnum = index_key.attnum
+                        ORDER BY index_key.ordinality
+                    ) AS columns
+                FROM pg_class AS index_class
+                JOIN pg_namespace AS index_namespace
+                    ON index_namespace.oid = index_class.relnamespace
+                JOIN pg_index AS index_data
+                    ON index_data.indexrelid = index_class.oid
+                JOIN pg_class AS table_class
+                    ON table_class.oid = index_data.indrelid
+                WHERE index_class.relname = :index_name
+                    AND index_namespace.nspname = current_schema()
+                    AND index_class.relkind IN ('i', 'I')
+                """
+            ),
+            {"index_name": OPEN_ACCESS_REVOCATION_REQUEST_INDEX_NAME},
+        ).mappings().one_or_none()
+        if row is None:
+            return None
+        return {
+            "columns": tuple(row["columns"]),
+            "partial": bool(row["partial"]),
+            "predicate": row["predicate"] or "",
+            "table_name": row["table_name"],
+            "unique": bool(row["unique"]),
+        }
+    raise RuntimeError(
+        "Unsupported database dialect for access revocation request open index: "
+        f"{connection.dialect.name}. Supported dialects: postgresql, sqlite."
+    )
+
+
+def open_access_revocation_request_index_is_valid(index: dict[str, Any] | None) -> bool:
+    if index is None:
+        return False
+    return (
+        index["table_name"] == "access_revocation_requests"
+        and index["unique"]
+        and index["partial"]
+        and index["columns"] == OPEN_ACCESS_REVOCATION_REQUEST_INDEX_COLUMNS
+        and predicate_matches_open_revocation_request(index["predicate"])
+    )
+
+
+def has_duplicate_open_access_revocation_requests(connection) -> bool:
+    row = connection.execute(
+        text(
+            """
+            SELECT access_grant_id
+            FROM access_revocation_requests
+            WHERE status IN ('pending_approval', 'pending_action')
+            GROUP BY access_grant_id
+            HAVING COUNT(*) > 1
+            LIMIT 1
+            """
+        )
+    ).first()
+    return row is not None
 
 
 def ensure_audit_chain_index_unique_index(connection) -> None:
@@ -1153,15 +1404,172 @@ def normalize_index_predicate(predicate: str) -> str:
     return normalized.replace("(", "").replace(")", "")
 
 
+_INDEX_CAST_TYPE_PATTERN = (
+    r"(?:text|varchar(?:\s*\(\s*\d+\s*\))?|character\s+varying(?:\s*\(\s*\d+\s*\))?)"
+)
+_STATUS_COLUMN_PATTERN = rf"(?:\(*\s*status\s*\)*)(?:\s*::\s*{_INDEX_CAST_TYPE_PATTERN})?"
+
+
+def normalize_predicate_sql(predicate: str) -> str:
+    result: list[str] = []
+    in_string = False
+    index = 0
+    while index < len(predicate):
+        char = predicate[index]
+        if char == "'":
+            result.append(char)
+            if in_string and index + 1 < len(predicate) and predicate[index + 1] == "'":
+                result.append(predicate[index + 1])
+                index += 2
+                continue
+            in_string = not in_string
+        elif in_string:
+            result.append(char)
+        else:
+            result.append(char.lower().replace('"', ""))
+        index += 1
+    return re.sub(r"\s+", " ", "".join(result)).strip()
+
+
+def outer_parentheses_wrap_expression(expression: str) -> bool:
+    if not expression.startswith("(") or not expression.endswith(")"):
+        return False
+    depth = 0
+    in_string = False
+    for index, char in enumerate(expression):
+        if char == "'":
+            if in_string and index + 1 < len(expression) and expression[index + 1] == "'":
+                continue
+            in_string = not in_string
+        elif in_string:
+            continue
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and index != len(expression) - 1:
+                return False
+            if depth < 0:
+                return False
+    return depth == 0 and not in_string
+
+
+def strip_outer_parentheses(expression: str) -> str:
+    stripped = expression.strip()
+    while outer_parentheses_wrap_expression(stripped):
+        stripped = stripped[1:-1].strip()
+    return stripped
+
+
+def strip_trailing_casts(expression: str) -> str:
+    stripped = strip_outer_parentheses(expression)
+    while True:
+        match = re.fullmatch(
+            rf"(?P<body>.+)\s*::\s*{_INDEX_CAST_TYPE_PATTERN}(?:\s*\[\s*\])?\s*",
+            stripped,
+        )
+        if match is None:
+            return stripped
+        stripped = strip_outer_parentheses(match.group("body"))
+
+
+def split_sql_list(expression: str) -> list[str] | None:
+    items: list[str] = []
+    start = 0
+    depth = 0
+    in_string = False
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if char == "'":
+            if in_string and index + 1 < len(expression) and expression[index + 1] == "'":
+                index += 2
+                continue
+            in_string = not in_string
+        elif in_string:
+            pass
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and depth == 0:
+            items.append(expression[start:index].strip())
+            start = index + 1
+        index += 1
+    if in_string or depth != 0:
+        return None
+    items.append(expression[start:].strip())
+    return items
+
+
+def parse_status_literal(expression: str) -> str | None:
+    stripped = strip_trailing_casts(expression)
+    match = re.fullmatch(r"'(?P<value>(?:''|[^'])*)'", stripped)
+    if match is None:
+        return None
+    return match.group("value").replace("''", "'")
+
+
+def parse_status_values(expression: str) -> list[str] | None:
+    items = split_sql_list(expression)
+    if items is None or not items:
+        return None
+    values: list[str] = []
+    for item in items:
+        value = parse_status_literal(item)
+        if value is None:
+            return None
+        values.append(value)
+    return values
+
+
+def status_values_match(values: list[str] | None, expected_statuses: frozenset[str]) -> bool:
+    if values is None:
+        return False
+    return len(values) == len(expected_statuses) and set(values) == expected_statuses
+
+
+def predicate_matches_status_values(predicate: str, expected_statuses: frozenset[str]) -> bool:
+    expression = strip_outer_parentheses(normalize_predicate_sql(predicate))
+    in_match = re.fullmatch(
+        rf"(?P<column>{_STATUS_COLUMN_PATTERN})\s+in\s*\((?P<values>.+)\)",
+        expression,
+    )
+    if in_match is not None:
+        return status_values_match(parse_status_values(in_match.group("values")), expected_statuses)
+
+    any_match = re.fullmatch(
+        rf"(?P<column>{_STATUS_COLUMN_PATTERN})\s*=\s*any\s*\((?P<array>.+)\)",
+        expression,
+    )
+    if any_match is None:
+        return False
+
+    array_expression = strip_trailing_casts(any_match.group("array"))
+    array_match = re.fullmatch(r"array\s*\[(?P<values>.+)\]", array_expression)
+    if array_match is None:
+        return False
+    return status_values_match(parse_status_values(array_match.group("values")), expected_statuses)
+
+
 def predicate_matches_outstanding(predicate: str) -> bool:
-    normalized = normalize_index_predicate(predicate)
-    if normalized == normalize_index_predicate(ACTIVE_GRANT_INDEX_PREDICATE):
-        return True
-    return (
-        "status" in normalized
-        and "active" in normalized
-        and "pending_revocation" in normalized
-        and ("in" in normalized or "any" in normalized)
+    return predicate_matches_status_values(
+        predicate,
+        frozenset({GrantStatus.ACTIVE.value, GrantStatus.PENDING_REVOCATION.value}),
+    )
+
+
+def predicate_matches_open_revocation_request(predicate: str) -> bool:
+    return predicate_matches_status_values(
+        predicate,
+        frozenset(
+            {
+                AccessRevocationRequestStatus.PENDING_APPROVAL.value,
+                AccessRevocationRequestStatus.PENDING_ACTION.value,
+            }
+        ),
     )
 
 
